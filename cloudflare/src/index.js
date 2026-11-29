@@ -2466,8 +2466,8 @@ const SANGHA_SIGNUP_TOKEN_TTL_SEC = 1800; // 30m capability window for Step-2 pl
 const VALID_SANGHA_PLATFORMS = new Map([
   ["macos", "macOS"],
   ["windows", "Windows"],
-  ["ios", "iOS / iPad"],
-  ["ableton", "Ableton / DAW"],
+  ["ios", "iOS"],
+  ["android", "Android"],
 ]);
 
 function randomHexToken(byteLen = 16) {
@@ -2525,7 +2525,7 @@ function buildSanghaWaitlistEmail(rec) {
   const text = [
     headline,
     `Subscriber: ${rec.email_raw}`,
-    `Setup: ${platformLabel || "Not selected yet"}`,
+    `Platform: ${platformLabel || "Not selected yet"}`,
     `Audience: ${rec.is_owner ? "Owner test (is_owner=1)" : "Visitor"}`,
     `Source: ${rec.source}`,
     `Visitor waitlist total: ${rec.visitor_total}`,
@@ -2536,7 +2536,7 @@ function buildSanghaWaitlistEmail(rec) {
   const html = `<div style="font-family:Inter,system-ui,sans-serif;line-height:1.5;color:#1d1d1f">
     <h2 style="margin:0 0 12px">${escHtml(headline)}</h2>
     <p><strong>Subscriber:</strong> <a href="${escHtml(replyMailtoHref)}">${escHtml(rec.email_raw)}</a></p>
-    <p><strong>Setup:</strong> ${escHtml(platformLabel || "Not selected yet")}</p>
+    <p><strong>Platform:</strong> ${escHtml(platformLabel || "Not selected yet")}</p>
     <p><strong>Audience:</strong> ${escHtml(rec.is_owner ? "Owner test (excluded from Visitor stats)" : "Visitor")}</p>
     <p><strong>Visitor waitlist:</strong> ${Number(rec.visitor_total || 0)}</p>
     <p><strong>Country · Time:</strong> ${escHtml(rec.country || "Unknown")} · ${escHtml(rec.created_at)}</p>
@@ -2848,7 +2848,7 @@ async function handlePostSanghaInterest(request, env, ctx, corsHeaders) {
 }
 
 function emptyPlatformCounts() {
-  return { macos: 0, windows: 0, ios: 0, ableton: 0, unspecified: 0 };
+  return { macos: 0, windows: 0, ios: 0, android: 0, unspecified: 0 };
 }
 
 function accumulatePlatformCounts(rows) {
