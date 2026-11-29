@@ -17,8 +17,9 @@ database_id = "67a04f02-fb3a-46d8-8382-369d223f0797"
 migrations_dir = "migrations"
 
 # Secrets configured via `wrangler secret put` (never committed in plaintext):
-#   - GITHUB_DISPATCH_TOKEN (GitHub token dispatching alerts to private BillTribble/music-map-notifications where github-actions[bot] opens @BillTribble Issues)
-#   - NOTIFY_TO_EMAIL       (recipient address when direct SMTP/Resend transport is enabled)
+#   - GITHUB_DISPATCH_TOKEN  (GitHub token dispatching alerts to private BillTribble/music-map-notifications where github-actions[bot] opens @BillTribble Issues)
+#   - STATS_OWNER_AUTH_TOKEN (256-bit domain-separated bearer token derived from unlocked /stats/ VAULT session gating GET /api/sangha-waitlist PII)
+#   - NOTIFY_TO_EMAIL        (recipient address when direct SMTP/Resend transport is enabled)
 #   - RESEND_API_KEY        (optional: Resend API key for zero-DNS instant emails)
 #   - NOTIFY_FROM_EMAIL     (optional: sender address, defaults to onboarding@resend.dev)
 #   - IP_HASH_SALT          (random salt for privacy-preserving rate-limit & dedup hashing)

@@ -221,6 +221,28 @@ async function ensureSchema(db) {
         updated_at TEXT NOT NULL
       )
     `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS sangha_waitlist (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        email_norm TEXT NOT NULL UNIQUE,
+        email_raw TEXT NOT NULL,
+        platform TEXT DEFAULT NULL,
+        source TEXT NOT NULL DEFAULT 'sangha-looper',
+        session_hash TEXT NOT NULL DEFAULT '',
+        ip_hash TEXT NOT NULL DEFAULT '',
+        country TEXT NOT NULL DEFAULT '',
+        is_owner INTEGER NOT NULL DEFAULT 0,
+        unsubscribe_token TEXT NOT NULL,
+        signup_token_hash TEXT NOT NULL DEFAULT '',
+        signup_token_expires_at INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+        notified_at TEXT DEFAULT NULL
+      )
+    `),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_sangha_waitlist_created ON sangha_waitlist(created_at DESC, id DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_sangha_waitlist_owner_created ON sangha_waitlist(is_owner, created_at DESC, id DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_sangha_waitlist_ip_created ON sangha_waitlist(ip_hash, created_at DESC)`),
   ]);
 
   // Self-heal any legacy v1/v3 tables missing 'play' CHECK, play rollups, or 'is_owner' partitioning
@@ -728,7 +750,7 @@ async function deliverEmailPayload(mail, env) {
             "X-GitHub-Api-Version": "2022-11-28",
           },
           body: JSON.stringify({
-            event_type: "music_map_alert",
+            event_type: mail.dispatchEventType || "music_map_alert",
             client_payload: {
               alert: {
                 subject: mail.subject,
@@ -2033,6 +2055,7 @@ async function handleEnrollOwnerSession(request, env, corsHeaders) {
   const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 
   let migratedEvents = 0;
+  let migratedWaitlist = 0;
   let affectedTrackIds = [];
 
   if (targetIsOwner === 1) {
@@ -2053,8 +2076,12 @@ async function handleEnrollOwnerSession(request, env, corsHeaders) {
       env.DB.prepare(
         `UPDATE music_map_track_listeners SET is_owner = 1 WHERE session_hash IN (?, ?) AND is_owner = 0`
       ).bind(primaryHash, fallbackHash),
+      env.DB.prepare(
+        `UPDATE sangha_waitlist SET is_owner = 1 WHERE session_hash IN (?, ?) AND is_owner = 0`
+      ).bind(primaryHash, fallbackHash),
     ]);
     migratedEvents = Number((batchRes[2] && batchRes[2].meta && batchRes[2].meta.changes) || 0);
+    migratedWaitlist = Number((batchRes[5] && batchRes[5].meta && batchRes[5].meta.changes) || 0);
     await recomputeVisitorTrackTotals(env.DB, affectedTrackIds);
   } else {
     await env.DB.prepare(`DELETE FROM music_map_owner_sessions WHERE session_hash IN (?, ?)`).bind(
@@ -2070,6 +2097,7 @@ async function handleEnrollOwnerSession(request, env, corsHeaders) {
       ok: true,
       is_owner: Boolean(targetIsOwner),
       migrated_events: migratedEvents,
+      migrated_waitlist: migratedWaitlist,
       affected_tracks: affectedTrackIds.length,
     },
     200,
@@ -2428,6 +2456,539 @@ async function handlePulsePreset(request, origin, env) {
   return jsonResponse({ ok: false, error: "Method not allowed" }, 405, cors);
 }
 
+// ----------------------------------------------------------------------------
+// Sangha Looper Early Access Waitlist (/api/sangha-interest & /api/sangha-waitlist)
+// ----------------------------------------------------------------------------
+const SANGHA_EMAIL_RE = /^[^\s@<>,"';:\\]+@[^\s@<>,"';:\\]+\.[a-zA-Z]{2,}$/;
+const SANGHA_SIGNUP_TOKEN_RE = /^[a-f0-9]{32,64}$/i;
+const SANGHA_IP_HOURLY_SIGNUP_CAP = 5;
+const SANGHA_SIGNUP_TOKEN_TTL_SEC = 1800; // 30m capability window for Step-2 platform chip
+const VALID_SANGHA_PLATFORMS = new Map([
+  ["macos", "macOS"],
+  ["windows", "Windows"],
+  ["ios", "iOS / iPad"],
+  ["ableton", "Ableton / DAW"],
+]);
+
+function randomHexToken(byteLen = 16) {
+  const buf = new Uint8Array(byteLen);
+  crypto.getRandomValues(buf);
+  return Array.from(buf)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function timingSafeEqualStr(a, b) {
+  const enc = new TextEncoder();
+  const [da, db] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(`tse-v1:${String(a)}`)),
+    crypto.subtle.digest("SHA-256", enc.encode(`tse-v1:${String(b)}`)),
+  ]);
+  const ua = new Uint8Array(da);
+  const ub = new Uint8Array(db);
+  let diff = String(a).length === String(b).length ? 0 : 1;
+  for (let i = 0; i < ua.length; i++) {
+    diff |= ua[i] ^ ub[i];
+  }
+  return diff === 0;
+}
+
+async function verifyOwnerWaitlistAuth(request, env) {
+  const rawAuth = String(request.headers.get("authorization") || "").trim();
+  if (!rawAuth) {
+    return { provided: false, valid: false };
+  }
+  const m = /^Bearer\s+([A-Za-z0-9._~+/-]{20,256})$/i.exec(rawAuth);
+  if (!m) {
+    return { provided: true, valid: false };
+  }
+  const candidate = m[1].trim();
+  const expected = String(env.STATS_OWNER_AUTH_TOKEN || "").trim();
+  if (!expected) {
+    return { provided: true, valid: false };
+  }
+  const ok = await timingSafeEqualStr(candidate, expected);
+  return { provided: true, valid: ok };
+}
+
+function buildSanghaWaitlistEmail(rec) {
+  const ownerPrefix = rec.is_owner ? "[Owner test] " : "";
+  const subject = `${ownerPrefix}✉ Sangha early access: ${rec.email_raw}`;
+  const headline = `${ownerPrefix}New Sangha Looper early-access signup`;
+  const deepLink = "https://billtribble.github.io/Sangha-Looper/#early-access";
+  const statsUrl = "https://billtribble.github.io/stats/";
+  const platformLabel = rec.platform ? VALID_SANGHA_PLATFORMS.get(rec.platform) || rec.platform : "";
+  const replyMailtoHref = `mailto:${encodeURIComponent(rec.email_raw)}?subject=${encodeURIComponent(
+    "Sangha Looper — Early Access"
+  )}`;
+
+  const text = [
+    headline,
+    `Subscriber: ${rec.email_raw}`,
+    `Setup: ${platformLabel || "Not selected yet"}`,
+    `Audience: ${rec.is_owner ? "Owner test (is_owner=1)" : "Visitor"}`,
+    `Source: ${rec.source}`,
+    `Visitor waitlist total: ${rec.visitor_total}`,
+    `Country / Time: ${rec.country || "Unknown"} · ${rec.created_at}`,
+    `Stats: ${statsUrl}`,
+  ].join("\n");
+
+  const html = `<div style="font-family:Inter,system-ui,sans-serif;line-height:1.5;color:#1d1d1f">
+    <h2 style="margin:0 0 12px">${escHtml(headline)}</h2>
+    <p><strong>Subscriber:</strong> <a href="${escHtml(replyMailtoHref)}">${escHtml(rec.email_raw)}</a></p>
+    <p><strong>Setup:</strong> ${escHtml(platformLabel || "Not selected yet")}</p>
+    <p><strong>Audience:</strong> ${escHtml(rec.is_owner ? "Owner test (excluded from Visitor stats)" : "Visitor")}</p>
+    <p><strong>Visitor waitlist:</strong> ${Number(rec.visitor_total || 0)}</p>
+    <p><strong>Country · Time:</strong> ${escHtml(rec.country || "Unknown")} · ${escHtml(rec.created_at)}</p>
+    <p><a href="${escHtml(statsUrl)}">Open /stats/ Waitlist</a> · <a href="${escHtml(deepLink)}">Open Sangha Looper</a></p>
+  </div>`;
+
+  return {
+    dispatchEventType: "sangha_waitlist",
+    subject,
+    headline,
+    deepLink,
+    statsUrl,
+    replyTo: rec.email_raw,
+    replyMailtoHref,
+    text,
+    html,
+    meta: {
+      event_type: "sangha_waitlist",
+      email: rec.email_raw,
+      platform: rec.platform || "",
+      platform_label: platformLabel,
+      source: rec.source || "sangha-looper",
+      country: rec.country || "",
+      is_owner: rec.is_owner ? 1 : 0,
+      visitor_total: Number(rec.visitor_total || 0),
+      created_at: rec.created_at,
+    },
+  };
+}
+
+async function notifySanghaWaitlistSignup(rec, env) {
+  const mail = buildSanghaWaitlistEmail(rec);
+  const deliveryStatus = await deliverEmailPayload(mail, env);
+  const didDeliver = isSuccessfulDelivery(deliveryStatus);
+  if (didDeliver) {
+    const notifiedIso = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+    await env.DB.prepare(`UPDATE sangha_waitlist SET notified_at = ? WHERE email_norm = ?`)
+      .bind(notifiedIso, rec.email_norm)
+      .run();
+  }
+  if (env.DEV_OUTBOX_ENABLED === "1") {
+    devOutbox.push({
+      suppressed: false,
+      did_deliver: didDeliver,
+      delivery_status: deliveryStatus,
+      event_type: "sangha_waitlist",
+      email: rec.email_raw,
+      platform: rec.platform || null,
+      is_owner: rec.is_owner ? 1 : 0,
+      subject: mail.subject,
+      created_at: rec.created_at,
+    });
+    if (devOutbox.length > 100) devOutbox.shift();
+  }
+}
+
+async function handlePostSanghaInterest(request, env, ctx, corsHeaders) {
+  const contentLength = Number(request.headers.get("content-length") || 0);
+  if (contentLength > 4096) {
+    return jsonResponse({ ok: false, error: "Payload too large" }, 413, corsHeaders);
+  }
+
+  let body;
+  try {
+    const rawText = await request.text();
+    if (rawText.length > 4096) {
+      return jsonResponse({ ok: false, error: "Payload too large" }, 413, corsHeaders);
+    }
+    body = JSON.parse(rawText);
+  } catch (_) {
+    return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400, corsHeaders);
+  }
+
+  // Silently 200-drop bots filling hidden honeypot fields
+  const honeypot = stripCrLf((body && (body.website || body.company)) || "", 200);
+  if (honeypot) {
+    return jsonResponse(
+      { ok: true, status: "created", signup_token: randomHexToken(16), platform: null },
+      200,
+      corsHeaders
+    );
+  }
+
+  const emailRaw = stripCrLf((body && body.email) || "", 254);
+  const emailNorm = emailRaw.toLowerCase();
+  const domainPart = emailNorm.split("@")[1] || "";
+  if (
+    !emailNorm ||
+    emailNorm.length > 254 ||
+    !SANGHA_EMAIL_RE.test(emailNorm) ||
+    domainPart.includes("..") ||
+    domainPart.startsWith(".") ||
+    domainPart.endsWith(".")
+  ) {
+    return jsonResponse({ ok: false, error: "Please enter a valid email address." }, 400, corsHeaders);
+  }
+
+  const nowDate = new Date();
+  const nowEpoch = Math.floor(nowDate.getTime() / 1000);
+  const nowIso = nowDate.toISOString().replace(/\.\d{3}Z$/, "Z");
+
+  const rawSignupToken = stripCrLf((body && body.signup_token) || "", 128);
+  const rawPlatform = stripCrLf((body && body.platform) || "", 32).toLowerCase();
+
+  // Step 2: Progressive 1-tap platform chip update gated by Step-1 capability signup_token
+  if (rawSignupToken) {
+    if (!SANGHA_SIGNUP_TOKEN_RE.test(rawSignupToken)) {
+      return jsonResponse({ ok: false, error: "Invalid signup token" }, 403, corsHeaders);
+    }
+    if (!rawPlatform || !VALID_SANGHA_PLATFORMS.has(rawPlatform)) {
+      return jsonResponse({ ok: false, error: "Invalid platform selection" }, 400, corsHeaders);
+    }
+
+    const row = await env.DB.prepare(
+      `SELECT id, platform, signup_token_hash, signup_token_expires_at
+       FROM sangha_waitlist
+       WHERE email_norm = ?
+       LIMIT 1`
+    )
+      .bind(emailNorm)
+      .first();
+
+    if (!row || !row.signup_token_hash || nowEpoch > Number(row.signup_token_expires_at || 0)) {
+      return jsonResponse(
+        { ok: false, error: "Signup session expired. Please submit your email again." },
+        403,
+        corsHeaders
+      );
+    }
+
+    const storedHashStr = String(row.signup_token_hash);
+    const isFillOnly = storedHashStr.startsWith("fillonly:");
+    const expectedHex = isFillOnly ? storedHashStr.slice("fillonly:".length) : storedHashStr;
+    const candidateHex = await sha256Hex(`sangha-signup-tok-v1:${rawSignupToken.toLowerCase()}`, 64);
+    const tokenOk = await timingSafeEqualStr(candidateHex, expectedHex);
+    if (!tokenOk) {
+      return jsonResponse(
+        { ok: false, error: "Signup session expired. Please submit your email again." },
+        403,
+        corsHeaders
+      );
+    }
+
+    // Never overwrite an already-saved platform from a duplicate email submission; never send a 2nd email
+    if (!isFillOnly || !row.platform) {
+      await env.DB.prepare(`UPDATE sangha_waitlist SET platform = ?, updated_at = ? WHERE id = ?`)
+        .bind(rawPlatform, nowIso, row.id)
+        .run();
+    }
+
+    return jsonResponse(
+      {
+        ok: true,
+        status: "updated",
+        platform: rawPlatform,
+        platform_label: VALID_SANGHA_PLATFORMS.get(rawPlatform),
+      },
+      200,
+      corsHeaders
+    );
+  }
+
+  // Step 1: Initial email capture
+  let initialPlatform = null;
+  if (rawPlatform) {
+    if (!VALID_SANGHA_PLATFORMS.has(rawPlatform)) {
+      return jsonResponse({ ok: false, error: "Invalid platform selection" }, 400, corsHeaders);
+    }
+    initialPlatform = rawPlatform;
+  }
+
+  const source = stripCrLf((body && body.source) || "sangha-looper", 64) || "sangha-looper";
+  const ipRaw = request.headers.get("cf-connecting-ip") || "0.0.0.0";
+  const salt = String(env.IP_HASH_SALT || "btmm-d1-default-salt-v1");
+  const ipHash = await sha256Hex(`${salt}:ip:${ipRaw}`, 20);
+
+  let sessionHash = stripCrLf((body && body.session_hash) || "", 64).toLowerCase();
+  let fallbackSessHash = "";
+  const rawSeed = stripCrLf((body && (body.session_id || body.visitor_seed)) || "", 128);
+  if (rawSeed && VISITOR_SEED_RE.test(rawSeed)) {
+    const domainInput = `btmm-session-v1:${rawSeed}`;
+    sessionHash = (await sha256Hex(domainInput, 24)).toLowerCase();
+    fallbackSessHash = fallbackHash24(domainInput).toLowerCase();
+  } else if (!SESSION_HASH_RE.test(sessionHash)) {
+    const ua = request.headers.get("user-agent") || "";
+    sessionHash = await sha256Hex(`${salt}:sess:${ipRaw}:${ua}`, 24);
+  }
+
+  const cfCountry = stripCrLf(
+    (request.cf && request.cf.country) || request.headers.get("cf-ipcountry") || "",
+    8
+  ).toUpperCase();
+  const country = cfCountry && cfCountry !== "XX" ? cfCountry : "";
+
+  const enrolledOwnerRow = fallbackSessHash
+    ? await env.DB.prepare(
+        `SELECT 1 AS ok FROM music_map_owner_sessions WHERE session_hash IN (?, ?) LIMIT 1`
+      )
+        .bind(sessionHash, fallbackSessHash)
+        .first()
+    : await env.DB.prepare(
+        `SELECT 1 AS ok FROM music_map_owner_sessions WHERE session_hash = ? LIMIT 1`
+      )
+        .bind(sessionHash)
+        .first();
+
+  const clientOwnerFlag =
+    body && (body.is_owner === true || body.is_owner === 1 || body.is_owner === "1");
+  const isOwnerVal = clientOwnerFlag || Boolean(enrolledOwnerRow) ? 1 : 0;
+
+  const existing = await env.DB.prepare(
+    `SELECT id, platform, is_owner, notified_at FROM sangha_waitlist WHERE email_norm = ? LIMIT 1`
+  )
+    .bind(emailNorm)
+    .first();
+
+  const signupToken = randomHexToken(16);
+  const rawTokHash = await sha256Hex(`sangha-signup-tok-v1:${signupToken}`, 64);
+  const expiresAt = nowEpoch + SANGHA_SIGNUP_TOKEN_TTL_SEC;
+
+  if (existing) {
+    // Duplicate email: never fire a duplicate notification or leak prior platform; guard existing platform with fillonly
+    const storedHash = existing.platform ? `fillonly:${rawTokHash}` : rawTokHash;
+    const nextIsOwner = Number(existing.is_owner || 0) === 1 || isOwnerVal === 1 ? 1 : 0;
+    const nextPlatform = existing.platform || initialPlatform || null;
+    await env.DB.prepare(
+      `UPDATE sangha_waitlist
+       SET platform = ?, is_owner = ?, signup_token_hash = ?, signup_token_expires_at = ?, updated_at = ?
+       WHERE id = ?`
+    )
+      .bind(nextPlatform, nextIsOwner, storedHash, expiresAt, nowIso, existing.id)
+      .run();
+
+    return jsonResponse(
+      { ok: true, status: "created", signup_token: signupToken, platform: null },
+      200,
+      corsHeaders
+    );
+  }
+
+  // Per-IP rate limit on new waitlist signups (max 5/hr per hashed IP)
+  const oneHourAgoIso = new Date(nowDate.getTime() - 3600 * 1000)
+    .toISOString()
+    .replace(/\.\d{3}Z$/, "Z");
+  const rateRow = await env.DB.prepare(
+    `SELECT COUNT(*) AS cnt FROM sangha_waitlist WHERE ip_hash = ? AND created_at >= ?`
+  )
+    .bind(ipHash, oneHourAgoIso)
+    .first();
+  if (Number((rateRow && rateRow.cnt) || 0) >= SANGHA_IP_HOURLY_SIGNUP_CAP) {
+    return jsonResponse(
+      { ok: false, error: "Too many signups from this network. Please try again later." },
+      429,
+      corsHeaders
+    );
+  }
+
+  const unsubscribeToken = randomHexToken(16);
+  await env.DB.prepare(
+    `INSERT INTO sangha_waitlist (
+       email_norm, email_raw, platform, source, session_hash, ip_hash, country,
+       is_owner, unsubscribe_token, signup_token_hash, signup_token_expires_at, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      emailNorm,
+      emailRaw,
+      initialPlatform,
+      source,
+      sessionHash,
+      ipHash,
+      country,
+      isOwnerVal,
+      unsubscribeToken,
+      rawTokHash,
+      expiresAt,
+      nowIso,
+      nowIso
+    )
+    .run();
+
+  const totalRow = await env.DB.prepare(
+    `SELECT COUNT(*) AS cnt FROM sangha_waitlist WHERE is_owner = 0`
+  ).first();
+  const visitorTotal = Number((totalRow && totalRow.cnt) || 0);
+
+  const signupRecord = {
+    email_norm: emailNorm,
+    email_raw: emailRaw,
+    platform: initialPlatform,
+    source,
+    country,
+    is_owner: isOwnerVal,
+    visitor_total: visitorTotal,
+    created_at: nowIso,
+  };
+
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(notifySanghaWaitlistSignup(signupRecord, env).catch(() => {}));
+  } else {
+    await notifySanghaWaitlistSignup(signupRecord, env).catch(() => {});
+  }
+
+  return jsonResponse(
+    { ok: true, status: "created", signup_token: signupToken, platform: initialPlatform },
+    200,
+    corsHeaders
+  );
+}
+
+function emptyPlatformCounts() {
+  return { macos: 0, windows: 0, ios: 0, ableton: 0, unspecified: 0 };
+}
+
+function accumulatePlatformCounts(rows) {
+  const out = emptyPlatformCounts();
+  for (const r of rows || []) {
+    const rawKey = String((r && r.platform) || "").toLowerCase();
+    const cnt = Number((r && r.cnt) || 0);
+    if (Object.prototype.hasOwnProperty.call(out, rawKey) && rawKey !== "unspecified") {
+      out[rawKey] += cnt;
+    } else {
+      out.unspecified += cnt;
+    }
+  }
+  return out;
+}
+
+async function handleGetSanghaWaitlist(request, url, env, corsHeaders) {
+  const auth = await verifyOwnerWaitlistAuth(request, env);
+  const requireAuth = url.searchParams.get("require_auth") === "1";
+
+  if (auth.provided && !auth.valid) {
+    return jsonResponse({ ok: false, error: "Unauthorized" }, 401, corsHeaders);
+  }
+  if (requireAuth && !auth.valid) {
+    return jsonResponse({ ok: false, error: "Owner authentication required" }, 401, corsHeaders);
+  }
+
+  const audience = normalizeAudience(url.searchParams.get("audience"));
+  const isOwnerVal = audience === "owner" ? 1 : 0;
+  const rangeKey = normalizeRangeKey(url.searchParams.get("range"));
+  const sinceIso = rangeToSinceIso(rangeKey);
+  const windowOnly = url.searchParams.get("window_only") === "1";
+  const generatedAt = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+
+  const [totalRow, winRow, platAllRes, platWinRes] = await Promise.all([
+    env.DB.prepare(`SELECT COUNT(*) AS cnt FROM sangha_waitlist WHERE is_owner = ?`)
+      .bind(isOwnerVal)
+      .first(),
+    rangeKey === "all"
+      ? Promise.resolve(null)
+      : env.DB.prepare(
+          `SELECT COUNT(*) AS cnt FROM sangha_waitlist WHERE is_owner = ? AND created_at >= ?`
+        )
+          .bind(isOwnerVal, sinceIso)
+          .first(),
+    env.DB.prepare(
+      `SELECT COALESCE(platform, '') AS platform, COUNT(*) AS cnt
+       FROM sangha_waitlist
+       WHERE is_owner = ?
+       GROUP BY COALESCE(platform, '')`
+    )
+      .bind(isOwnerVal)
+      .all(),
+    rangeKey === "all"
+      ? Promise.resolve(null)
+      : env.DB.prepare(
+          `SELECT COALESCE(platform, '') AS platform, COUNT(*) AS cnt
+           FROM sangha_waitlist
+           WHERE is_owner = ? AND created_at >= ?
+           GROUP BY COALESCE(platform, '')`
+        )
+          .bind(isOwnerVal, sinceIso)
+          .all(),
+  ]);
+
+  const total = Number((totalRow && totalRow.cnt) || 0);
+  const windowCount = rangeKey === "all" ? total : Number((winRow && winRow.cnt) || 0);
+  const byPlatform = accumulatePlatformCounts((platAllRes && platAllRes.results) || []);
+  const windowByPlatform =
+    rangeKey === "all"
+      ? { ...byPlatform }
+      : accumulatePlatformCounts((platWinRes && platWinRes.results) || []);
+
+  // STRICT PII GATE: Unauthenticated callers NEVER receive raw email addresses
+  if (!auth.valid) {
+    return jsonResponse(
+      {
+        ok: true,
+        authenticated: false,
+        generated_at: generatedAt,
+        audience,
+        range: rangeKey,
+        total,
+        window_count: windowCount,
+        by_platform: byPlatform,
+        window_by_platform: windowByPlatform,
+      },
+      200,
+      corsHeaders
+    );
+  }
+
+  const signupsSql = windowOnly && rangeKey !== "all"
+    ? `SELECT id, email_raw, platform, source, country, is_owner, created_at, updated_at
+       FROM sangha_waitlist
+       WHERE is_owner = ? AND created_at >= ?
+       ORDER BY created_at DESC, id DESC
+       LIMIT 500`
+    : `SELECT id, email_raw, platform, source, country, is_owner, created_at, updated_at
+       FROM sangha_waitlist
+       WHERE is_owner = ?
+       ORDER BY created_at DESC, id DESC
+       LIMIT 500`;
+
+  const rowsRes =
+    windowOnly && rangeKey !== "all"
+      ? await env.DB.prepare(signupsSql).bind(isOwnerVal, sinceIso).all()
+      : await env.DB.prepare(signupsSql).bind(isOwnerVal).all();
+
+  const signups = ((rowsRes && rowsRes.results) || []).map((r) => ({
+    id: Number(r.id),
+    email: r.email_raw,
+    platform: r.platform || null,
+    platform_label: r.platform ? VALID_SANGHA_PLATFORMS.get(r.platform) || r.platform : null,
+    source: r.source || "sangha-looper",
+    country: r.country || "",
+    is_owner: Number(r.is_owner || 0),
+    in_window: rangeKey === "all" ? true : String(r.created_at || "") >= sinceIso,
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+  }));
+
+  return jsonResponse(
+    {
+      ok: true,
+      authenticated: true,
+      generated_at: generatedAt,
+      audience,
+      range: rangeKey,
+      total,
+      window_count: windowCount,
+      by_platform: byPlatform,
+      window_by_platform: windowByPlatform,
+      signups,
+    },
+    200,
+    corsHeaders
+  );
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -2497,6 +3058,14 @@ export default {
 
     if (url.pathname === "/api/hotlist" && request.method === "GET") {
       return handleGetHotlist(url, env, corsHeaders);
+    }
+
+    if (url.pathname === "/api/sangha-interest" && request.method === "POST") {
+      return handlePostSanghaInterest(request, env, ctx, corsHeaders);
+    }
+
+    if (url.pathname === "/api/sangha-waitlist" && request.method === "GET") {
+      return handleGetSanghaWaitlist(request, url, env, corsHeaders);
     }
 
     return jsonResponse({ ok: false, error: "Not found" }, 404, corsHeaders);
