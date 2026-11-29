@@ -24,6 +24,7 @@ const IP_EVENTS_PER_MIN_CAP = 90;              // Max 90 event writes/min per ha
 const POPULAR_CACHE_TTL_MS = 15 * 1000;        // 15s edge/isolate cache for /api/popular (cleared on write)
 
 let schemaInitialized = false;
+const initializedDbs = new WeakSet();
 const devOutbox = [];
 const popularCache = new Map();
 
@@ -116,8 +117,51 @@ function jsonResponse(body, status = 200, corsHeaders = {}, extraHeaders = {}) {
   });
 }
 
+async function ensureSanghaWaitlistSchema(db) {
+  if (!db) return;
+  const row = await db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sangha_waitlist'`)
+    .first();
+  const sanghaDdl = String((row && row.sql) || "");
+  if (!sanghaDdl) return;
+
+  const needsUpdatedAt = !/\bupdated_at\b/i.test(sanghaDdl);
+  const needsNotifiedAt = !/\bnotified_at\b/i.test(sanghaDdl);
+  const stmts = [];
+  if (needsUpdatedAt) {
+    stmts.push(db.prepare(`ALTER TABLE sangha_waitlist ADD COLUMN updated_at TEXT`));
+  }
+  if (needsNotifiedAt) {
+    stmts.push(db.prepare(`ALTER TABLE sangha_waitlist ADD COLUMN notified_at TEXT`));
+  }
+  if (needsUpdatedAt) {
+    stmts.push(
+      db.prepare(
+        `UPDATE sangha_waitlist SET updated_at = created_at WHERE updated_at IS NULL OR updated_at = ''`
+      )
+    );
+  }
+  if (needsNotifiedAt) {
+    // Backfill pre-existing rows on first migration so historical signups never re-send alerts
+    stmts.push(
+      db.prepare(`UPDATE sangha_waitlist SET notified_at = created_at WHERE notified_at IS NULL`)
+    );
+  }
+  if (stmts.length) {
+    await db.batch(stmts);
+  }
+
+  await db
+    .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_sangha_waitlist_pending_notify ON sangha_waitlist(notified_at, created_at)`
+    )
+    .run();
+}
+
 async function ensureSchema(db) {
-  if (schemaInitialized || !db) return;
+  if (!db) return;
+  const isNativeD1 = Boolean(db.constructor && db.constructor.name === "D1Database");
+  if ((isNativeD1 && schemaInitialized) || initializedDbs.has(db)) return;
   await db.batch([
     db.prepare(`
       CREATE TABLE IF NOT EXISTS music_map_events (
@@ -327,6 +371,8 @@ async function ensureSchema(db) {
     await db.batch(ownerColAlters);
   }
 
+  await ensureSanghaWaitlistSchema(db);
+
   await db.batch([
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_mm_events_created ON music_map_events(created_at DESC, id DESC)`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_mm_events_track ON music_map_events(track_id, event_type)`),
@@ -338,7 +384,10 @@ async function ensureSchema(db) {
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_mm_listeners_track_owner ON music_map_track_listeners(track_id, is_owner)`),
   ]);
 
-  schemaInitialized = true;
+  initializedDbs.add(db);
+  if (isNativeD1) {
+    schemaInitialized = true;
+  }
 }
 
 function normalizeFormat(rawFormat, eventType) {
@@ -780,7 +829,7 @@ async function deliverEmailPayload(mail, env) {
     }
   }
 
-  if (env.DEV_OUTBOX_ENABLED === "1" && env.SIMULATE_NO_TRANSPORT !== "1") {
+  if (!statuses.length && env.DEV_OUTBOX_ENABLED === "1" && env.SIMULATE_NO_TRANSPORT !== "1") {
     statuses.push(`dev_outbox:captured:${recipients.length}`);
   }
 
@@ -2463,12 +2512,32 @@ const SANGHA_EMAIL_RE = /^[^\s@<>,"';:\\]+@[^\s@<>,"';:\\]+\.[a-zA-Z]{2,}$/;
 const SANGHA_SIGNUP_TOKEN_RE = /^[a-f0-9]{32,64}$/i;
 const SANGHA_IP_HOURLY_SIGNUP_CAP = 5;
 const SANGHA_SIGNUP_TOKEN_TTL_SEC = 1800; // 30m capability window for Step-2 platform chip
+const SANGHA_PLATFORM_SETTLE_SEC = 30;    // 30s settle after Step-2 platform chip selection
+const SANGHA_DEFERRED_NOTIFY_SEC = 5 * 60; // 5m timer before sending with "Not selected"
+const SANGHA_FLUSH_BATCH_LIMIT = 25;
 const VALID_SANGHA_PLATFORMS = new Map([
   ["macos", "macOS"],
   ["windows", "Windows"],
   ["ios", "iOS"],
   ["android", "Android"],
 ]);
+
+function getNowDate(env, overrideMs) {
+  if (typeof overrideMs === "number" && Number.isFinite(overrideMs) && overrideMs > 0) {
+    return new Date(overrideMs);
+  }
+  if (env && env.__TEST_NOW_MS !== undefined && env.__TEST_NOW_MS !== null && env.__TEST_NOW_MS !== "") {
+    const n = Number(env.__TEST_NOW_MS);
+    if (Number.isFinite(n) && n > 0) {
+      return new Date(n);
+    }
+  }
+  return new Date();
+}
+
+function toIsoSec(date) {
+  return date.toISOString().replace(/\.\d{3}Z$/, "Z");
+}
 
 function randomHexToken(byteLen = 16) {
   const buf = new Uint8Array(byteLen);
@@ -2517,7 +2586,9 @@ function buildSanghaWaitlistEmail(rec) {
   const headline = `${ownerPrefix}New Sangha Looper early-access signup`;
   const deepLink = "https://billtribble.github.io/Sangha-Looper/#early-access";
   const statsUrl = "https://billtribble.github.io/stats/";
-  const platformLabel = rec.platform ? VALID_SANGHA_PLATFORMS.get(rec.platform) || rec.platform : "";
+  const platformLabel = rec.platform
+    ? VALID_SANGHA_PLATFORMS.get(rec.platform) || rec.platform
+    : "Not selected";
   const replyMailtoHref = `mailto:${encodeURIComponent(rec.email_raw)}?subject=${encodeURIComponent(
     "Sangha Looper — Early Access"
   )}`;
@@ -2525,7 +2596,7 @@ function buildSanghaWaitlistEmail(rec) {
   const text = [
     headline,
     `Subscriber: ${rec.email_raw}`,
-    `Platform: ${platformLabel || "Not selected yet"}`,
+    `Platform preference: ${platformLabel}`,
     `Audience: ${rec.is_owner ? "Owner test (is_owner=1)" : "Visitor"}`,
     `Source: ${rec.source}`,
     `Visitor waitlist total: ${rec.visitor_total}`,
@@ -2536,7 +2607,7 @@ function buildSanghaWaitlistEmail(rec) {
   const html = `<div style="font-family:Inter,system-ui,sans-serif;line-height:1.5;color:#1d1d1f">
     <h2 style="margin:0 0 12px">${escHtml(headline)}</h2>
     <p><strong>Subscriber:</strong> <a href="${escHtml(replyMailtoHref)}">${escHtml(rec.email_raw)}</a></p>
-    <p><strong>Platform:</strong> ${escHtml(platformLabel || "Not selected yet")}</p>
+    <p><strong>Platform preference:</strong> ${escHtml(platformLabel)}</p>
     <p><strong>Audience:</strong> ${escHtml(rec.is_owner ? "Owner test (excluded from Visitor stats)" : "Visitor")}</p>
     <p><strong>Visitor waitlist:</strong> ${Number(rec.visitor_total || 0)}</p>
     <p><strong>Country · Time:</strong> ${escHtml(rec.country || "Unknown")} · ${escHtml(rec.created_at)}</p>
@@ -2567,30 +2638,168 @@ function buildSanghaWaitlistEmail(rec) {
   };
 }
 
-async function notifySanghaWaitlistSignup(rec, env) {
-  const mail = buildSanghaWaitlistEmail(rec);
-  const deliveryStatus = await deliverEmailPayload(mail, env);
-  const didDeliver = isSuccessfulDelivery(deliveryStatus);
-  if (didDeliver) {
-    const notifiedIso = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
-    await env.DB.prepare(`UPDATE sangha_waitlist SET notified_at = ? WHERE email_norm = ?`)
-      .bind(notifiedIso, rec.email_norm)
+function getD1Changes(runRes) {
+  if (!runRes) return 0;
+  if (runRes.meta && typeof runRes.meta.changes === "number") {
+    return runRes.meta.changes;
+  }
+  if (typeof runRes.changes === "number") {
+    return runRes.changes;
+  }
+  return 0;
+}
+
+async function claimAndNotifySanghaWaitlistRow(emailNorm, env, opts = {}) {
+  const nowDate = getNowDate(env, opts.nowMs);
+  const nowMs = nowDate.getTime();
+  const claimedIso = toIsoSec(nowDate);
+  const requireDueWindow = opts.requireDueWindow !== false;
+
+  let claimRes;
+  if (requireDueWindow) {
+    const settleCutoffIso = toIsoSec(new Date(nowMs - SANGHA_PLATFORM_SETTLE_SEC * 1000));
+    const fiveMinCutoffIso = toIsoSec(new Date(nowMs - SANGHA_DEFERRED_NOTIFY_SEC * 1000));
+    claimRes = await env.DB.prepare(
+      `UPDATE sangha_waitlist
+       SET notified_at = ?
+       WHERE email_norm = ?
+         AND notified_at IS NULL
+         AND (
+           (COALESCE(platform, '') != '' AND updated_at <= ?)
+           OR created_at <= ?
+         )`
+    )
+      .bind(claimedIso, emailNorm, settleCutoffIso, fiveMinCutoffIso)
+      .run();
+  } else {
+    claimRes = await env.DB.prepare(
+      `UPDATE sangha_waitlist
+       SET notified_at = ?
+       WHERE email_norm = ?
+         AND notified_at IS NULL`
+    )
+      .bind(claimedIso, emailNorm)
       .run();
   }
-  if (env.DEV_OUTBOX_ENABLED === "1") {
-    devOutbox.push({
-      suppressed: false,
-      did_deliver: didDeliver,
-      delivery_status: deliveryStatus,
-      event_type: "sangha_waitlist",
-      email: rec.email_raw,
-      platform: rec.platform || null,
-      is_owner: rec.is_owner ? 1 : 0,
-      subject: mail.subject,
-      created_at: rec.created_at,
-    });
-    if (devOutbox.length > 100) devOutbox.shift();
+
+  if (getD1Changes(claimRes) <= 0) {
+    return { claimed: false, delivered: false };
   }
+
+  const [row, totalRow] = await Promise.all([
+    env.DB.prepare(
+      `SELECT id, email_norm, email_raw, platform, source, country, is_owner, created_at
+       FROM sangha_waitlist
+       WHERE email_norm = ?
+       LIMIT 1`
+    )
+      .bind(emailNorm)
+      .first(),
+    env.DB.prepare(`SELECT COUNT(*) AS cnt FROM sangha_waitlist WHERE is_owner = 0`).first(),
+  ]);
+
+  if (!row) {
+    return { claimed: true, delivered: false };
+  }
+
+  const rec = {
+    email_norm: row.email_norm,
+    email_raw: row.email_raw,
+    platform: row.platform || "",
+    source: row.source || "sangha-looper",
+    country: row.country || "",
+    is_owner: Number(row.is_owner || 0),
+    visitor_total: Number((totalRow && totalRow.cnt) || 0),
+    created_at: row.created_at,
+  };
+
+  let deliveryStatus = "";
+  let didDeliver = false;
+  let platformLabel = "Not selected";
+  try {
+    const mail = buildSanghaWaitlistEmail(rec);
+    platformLabel = mail.meta.platform_label;
+    deliveryStatus = await deliverEmailPayload(mail, env);
+    didDeliver = isSuccessfulDelivery(deliveryStatus);
+    if (env.DEV_OUTBOX_ENABLED === "1") {
+      devOutbox.push({
+        suppressed: false,
+        did_deliver: didDeliver,
+        delivery_status: deliveryStatus,
+        event_type: "sangha_waitlist",
+        email: rec.email_raw,
+        platform: rec.platform || null,
+        platform_label: platformLabel,
+        is_owner: rec.is_owner ? 1 : 0,
+        subject: mail.subject,
+        created_at: rec.created_at,
+      });
+      if (devOutbox.length > 100) devOutbox.shift();
+    }
+  } catch (err) {
+    deliveryStatus = `exception:${String(err && err.message ? err.message : err).slice(0, 80)}`;
+    didDeliver = false;
+  }
+
+  if (!didDeliver) {
+    await env.DB.prepare(
+      `UPDATE sangha_waitlist SET notified_at = NULL WHERE email_norm = ? AND notified_at = ?`
+    )
+      .bind(emailNorm, claimedIso)
+      .run();
+    return { claimed: true, delivered: false, deliveryStatus };
+  }
+
+  return { claimed: true, delivered: true, deliveryStatus, platform_label: platformLabel };
+}
+
+async function flushDueSanghaWaitlistNotifications(env, nowOverrideMs) {
+  if (!env || !env.DB) return { checked: 0, sent: 0, failed: 0 };
+  await ensureSchema(env.DB);
+
+  const nowDate = getNowDate(env, nowOverrideMs);
+  const nowMs = nowDate.getTime();
+  const settleCutoffIso = toIsoSec(new Date(nowMs - SANGHA_PLATFORM_SETTLE_SEC * 1000));
+  const fiveMinCutoffIso = toIsoSec(new Date(nowMs - SANGHA_DEFERRED_NOTIFY_SEC * 1000));
+
+  const dueRes = await env.DB.prepare(
+    `SELECT email_norm
+     FROM sangha_waitlist
+     WHERE notified_at IS NULL
+       AND (
+         (COALESCE(platform, '') != '' AND updated_at <= ?)
+         OR created_at <= ?
+       )
+     ORDER BY created_at ASC, id ASC
+     LIMIT ?`
+  )
+    .bind(settleCutoffIso, fiveMinCutoffIso, SANGHA_FLUSH_BATCH_LIMIT)
+    .all();
+
+  const candidates = (dueRes && dueRes.results) || [];
+  let sent = 0;
+  let failed = 0;
+  for (const row of candidates) {
+    if (!row || !row.email_norm) continue;
+    const res = await claimAndNotifySanghaWaitlistRow(row.email_norm, env, {
+      nowMs,
+      requireDueWindow: true,
+    });
+    if (res.delivered) {
+      sent++;
+    } else if (res.claimed) {
+      failed++;
+    }
+  }
+  return { checked: candidates.length, sent, failed };
+}
+
+function scheduleSanghaWaitlistFlush(env, ctx) {
+  const work = flushDueSanghaWaitlistNotifications(env).catch(() => {});
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(work);
+  }
+  return work;
 }
 
 async function handlePostSanghaInterest(request, env, ctx, corsHeaders) {
@@ -2634,9 +2843,9 @@ async function handlePostSanghaInterest(request, env, ctx, corsHeaders) {
     return jsonResponse({ ok: false, error: "Please enter a valid email address." }, 400, corsHeaders);
   }
 
-  const nowDate = new Date();
+  const nowDate = getNowDate(env);
   const nowEpoch = Math.floor(nowDate.getTime() / 1000);
-  const nowIso = nowDate.toISOString().replace(/\.\d{3}Z$/, "Z");
+  const nowIso = toIsoSec(nowDate);
 
   const rawSignupToken = stripCrLf((body && body.signup_token) || "", 128);
   const rawPlatform = stripCrLf((body && body.platform) || "", 32).toLowerCase();
@@ -2686,6 +2895,8 @@ async function handlePostSanghaInterest(request, env, ctx, corsHeaders) {
         .bind(rawPlatform, nowIso, row.id)
         .run();
     }
+
+    scheduleSanghaWaitlistFlush(env, ctx);
 
     return jsonResponse(
       {
@@ -2748,7 +2959,7 @@ async function handlePostSanghaInterest(request, env, ctx, corsHeaders) {
   const isOwnerVal = clientOwnerFlag || Boolean(enrolledOwnerRow) ? 1 : 0;
 
   const existing = await env.DB.prepare(
-    `SELECT id, platform, is_owner, notified_at FROM sangha_waitlist WHERE email_norm = ? LIMIT 1`
+    `SELECT id, platform, is_owner, updated_at, notified_at FROM sangha_waitlist WHERE email_norm = ? LIMIT 1`
   )
     .bind(emailNorm)
     .first();
@@ -2762,13 +2973,17 @@ async function handlePostSanghaInterest(request, env, ctx, corsHeaders) {
     const storedHash = existing.platform ? `fillonly:${rawTokHash}` : rawTokHash;
     const nextIsOwner = Number(existing.is_owner || 0) === 1 || isOwnerVal === 1 ? 1 : 0;
     const nextPlatform = existing.platform || initialPlatform || null;
+    const nextUpdatedAt =
+      nextPlatform !== (existing.platform || null) ? nowIso : existing.updated_at || nowIso;
     await env.DB.prepare(
       `UPDATE sangha_waitlist
        SET platform = ?, is_owner = ?, signup_token_hash = ?, signup_token_expires_at = ?, updated_at = ?
        WHERE id = ?`
     )
-      .bind(nextPlatform, nextIsOwner, storedHash, expiresAt, nowIso, existing.id)
+      .bind(nextPlatform, nextIsOwner, storedHash, expiresAt, nextUpdatedAt, existing.id)
       .run();
+
+    scheduleSanghaWaitlistFlush(env, ctx);
 
     return jsonResponse(
       { ok: true, status: "created", signup_token: signupToken, platform: null },
@@ -2798,8 +3013,9 @@ async function handlePostSanghaInterest(request, env, ctx, corsHeaders) {
   await env.DB.prepare(
     `INSERT INTO sangha_waitlist (
        email_norm, email_raw, platform, source, session_hash, ip_hash, country,
-       is_owner, unsubscribe_token, signup_token_hash, signup_token_expires_at, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       is_owner, unsubscribe_token, signup_token_hash, signup_token_expires_at,
+       created_at, updated_at, notified_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
   )
     .bind(
       emailNorm,
@@ -2818,27 +3034,20 @@ async function handlePostSanghaInterest(request, env, ctx, corsHeaders) {
     )
     .run();
 
-  const totalRow = await env.DB.prepare(
-    `SELECT COUNT(*) AS cnt FROM sangha_waitlist WHERE is_owner = 0`
-  ).first();
-  const visitorTotal = Number((totalRow && totalRow.cnt) || 0);
-
-  const signupRecord = {
-    email_norm: emailNorm,
-    email_raw: emailRaw,
-    platform: initialPlatform,
-    source,
-    country,
-    is_owner: isOwnerVal,
-    visitor_total: visitorTotal,
-    created_at: nowIso,
-  };
-
-  if (ctx && typeof ctx.waitUntil === "function") {
-    ctx.waitUntil(notifySanghaWaitlistSignup(signupRecord, env).catch(() => {}));
-  } else {
-    await notifySanghaWaitlistSignup(signupRecord, env).catch(() => {});
+  // Hold notification while platform is empty (waits for Step-2 30s settle or 5-min Cron expiry);
+  // if a single-shot caller supplied a valid platform up front, claim & send atomically.
+  if (initialPlatform) {
+    const immediateTask = claimAndNotifySanghaWaitlistRow(emailNorm, env, {
+      nowMs: nowDate.getTime(),
+      requireDueWindow: false,
+    }).catch(() => {});
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(immediateTask);
+    } else {
+      await immediateTask;
+    }
   }
+  scheduleSanghaWaitlistFlush(env, ctx);
 
   return jsonResponse(
     { ok: true, status: "created", signup_token: signupToken, platform: initialPlatform },
@@ -3053,21 +3262,50 @@ export default {
     }
 
     if (url.pathname === "/api/popular" && request.method === "GET") {
+      scheduleSanghaWaitlistFlush(env, ctx);
       return handleGetPopular(request, url, env, corsHeaders);
     }
 
     if (url.pathname === "/api/hotlist" && request.method === "GET") {
+      scheduleSanghaWaitlistFlush(env, ctx);
       return handleGetHotlist(url, env, corsHeaders);
     }
 
-    if (url.pathname === "/api/sangha-interest" && request.method === "POST") {
+    if (
+      (url.pathname === "/api/sangha-interest" || url.pathname === "/api/sangha-waitlist") &&
+      request.method === "POST"
+    ) {
       return handlePostSanghaInterest(request, env, ctx, corsHeaders);
     }
 
     if (url.pathname === "/api/sangha-waitlist" && request.method === "GET") {
+      scheduleSanghaWaitlistFlush(env, ctx);
       return handleGetSanghaWaitlist(request, url, env, corsHeaders);
     }
 
     return jsonResponse({ ok: false, error: "Not found" }, 404, corsHeaders);
   },
+
+  async scheduled(event, env, ctx) {
+    const scheduledMs =
+      env && env.__TEST_NOW_MS !== undefined && env.__TEST_NOW_MS !== null && env.__TEST_NOW_MS !== ""
+        ? Number(env.__TEST_NOW_MS)
+        : event &&
+            typeof event.scheduledTime === "number" &&
+            Number.isFinite(event.scheduledTime) &&
+            event.scheduledTime > 0
+          ? event.scheduledTime
+          : Date.now();
+    const work = flushDueSanghaWaitlistNotifications(env, scheduledMs);
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(work);
+    }
+    return await work;
+  },
+};
+
+export {
+  buildSanghaWaitlistEmail,
+  ensureSanghaWaitlistSchema,
+  flushDueSanghaWaitlistNotifications,
 };

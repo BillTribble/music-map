@@ -8,6 +8,9 @@ MUSIC_MAP_BASE_URL = "https://billtribble.github.io/music-map/"
 ALLOWED_ORIGINS = "https://billtribble.github.io,https://billtribble.com,https://www.billtribble.com"
 GITHUB_DISPATCH_REPO = "BillTribble/music-map-notifications"
 
+[triggers]
+crons = ["* * * * *"]
+
 # Provisioned via: wrangler d1 create music-map-db
 # Note: database_id is populated automatically during live provisioning (local dev uses local SQLite persistence).
 [[d1_databases]]

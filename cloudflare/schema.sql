@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS sangha_waitlist (
 CREATE INDEX IF NOT EXISTS idx_sangha_waitlist_created ON sangha_waitlist(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_sangha_waitlist_owner_created ON sangha_waitlist(is_owner, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_sangha_waitlist_ip_created ON sangha_waitlist(ip_hash, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sangha_waitlist_pending_notify ON sangha_waitlist(notified_at, created_at);
 
 
 
