@@ -14,19 +14,25 @@ const TRACK_ID_RE = /^[a-zA-Z0-9_.:-]{1,120}$/;
 const SESSION_HASH_RE = /^[a-f0-9]{12,64}$/i;
 const VISITOR_SEED_RE = /^[a-zA-Z0-9_.:-]{16,128}$/;
 const PLAY_ID_RE = /^[a-zA-Z0-9_-]{6,64}$/;
+const VISIT_ID_RE = /^[a-zA-Z0-9_.:-]{12,80}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const BOT_UA_RE =
+  /HeadlessChrome|PhantomJS|Playwright|Puppeteer|Selenium|Googlebot|bingbot|Baiduspider|YandexBot|DuckDuckBot|Slurp|AhrefsBot|SemrushBot|MJ12bot|DotBot|PetalBot|Bytespider|facebookexternalhit|Facebot|Twitterbot|LinkedInBot|Slackbot|Discordbot|WhatsApp|TelegramBot|Applebot|ia_archiver|curl\/|Wget\/|python-requests|python-urllib|Go-http-client|UptimeRobot/i;
 
 const STAR_EMAIL_COOLDOWN_SEC = 12 * 3600;     // 12h per (session_hash, track_id) prevents ★/☆ toggle spam
 const DOWNLOAD_EMAIL_COOLDOWN_SEC = 10 * 60;   // 10m per (session_hash, track_id, format) prevents double-click dupes
 const REQUEST_EMAIL_COOLDOWN_SEC = 300;        // 5m per (session_hash, track_id, requester_email) prevents accidental double-submit
 const IP_EMAIL_HOURLY_CAP = 15;                // Max 15 notification emails/hr per hashed IP
 const IP_EVENTS_PER_MIN_CAP = 90;              // Max 90 event writes/min per hashed IP
+const IP_DWELL_NEW_VISITS_PER_MIN_CAP = 90;    // Max 90 new dwell visits/min per hashed IP
 const POPULAR_CACHE_TTL_MS = 15 * 1000;        // 15s edge/isolate cache for /api/popular (cleared on write)
+const DWELL_CACHE_TTL_MS = 10 * 1000;          // 10s isolate cache for /api/dwell (cleared on write)
 
 let schemaInitialized = false;
 const initializedDbs = new WeakSet();
 const devOutbox = [];
 const popularCache = new Map();
+const dwellCache = new Map();
 
 function escHtml(val) {
   return String(val ?? "")
@@ -69,7 +75,10 @@ function fallbackHash24(input) {
 }
 
 function parseAllowedOrigins(env) {
-  const raw = String(env.ALLOWED_ORIGINS || "https://billtribble.github.io,https://billtribble.com,https://www.billtribble.com");
+  const raw = String(
+    env.ALLOWED_ORIGINS ||
+      "https://billtribble.github.io,https://billtribble.com,https://www.billtribble.com,https://awake-in.com,https://www.awake-in.com"
+  );
   return new Set(
     raw
       .split(",")
@@ -287,6 +296,29 @@ async function ensureSchema(db) {
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_sangha_waitlist_created ON sangha_waitlist(created_at DESC, id DESC)`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_sangha_waitlist_owner_created ON sangha_waitlist(is_owner, created_at DESC, id DESC)`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_sangha_waitlist_ip_created ON sangha_waitlist(ip_hash, created_at DESC)`),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS page_dwell_visits (
+        visit_id TEXT PRIMARY KEY,
+        site TEXT NOT NULL,
+        page_key TEXT NOT NULL,
+        page_path TEXT NOT NULL,
+        page_title TEXT NOT NULL DEFAULT '',
+        dwell_sec REAL NOT NULL DEFAULT 0,
+        source_kind TEXT NOT NULL DEFAULT 'beacon',
+        session_hash TEXT NOT NULL,
+        is_owner INTEGER NOT NULL DEFAULT 0,
+        ip_hash TEXT NOT NULL DEFAULT '',
+        country TEXT NOT NULL DEFAULT '',
+        referrer TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+      )
+    `),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_dwell_owner_created ON page_dwell_visits(is_owner, created_at DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_dwell_site_owner_created ON page_dwell_visits(site, is_owner, created_at DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_dwell_page_owner_created ON page_dwell_visits(page_key, is_owner, created_at DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_dwell_session ON page_dwell_visits(session_hash)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_dwell_ip_updated ON page_dwell_visits(ip_hash, updated_at DESC)`),
   ]);
 
   // Self-heal any legacy v1/v3 tables missing 'play' CHECK, play rollups, or 'is_owner' partitioning
@@ -2105,6 +2137,7 @@ async function handleEnrollOwnerSession(request, env, corsHeaders) {
 
   let migratedEvents = 0;
   let migratedWaitlist = 0;
+  let migratedDwell = 0;
   let affectedTrackIds = [];
 
   if (targetIsOwner === 1) {
@@ -2128,9 +2161,13 @@ async function handleEnrollOwnerSession(request, env, corsHeaders) {
       env.DB.prepare(
         `UPDATE sangha_waitlist SET is_owner = 1 WHERE session_hash IN (?, ?) AND is_owner = 0`
       ).bind(primaryHash, fallbackHash),
+      env.DB.prepare(
+        `UPDATE page_dwell_visits SET is_owner = 1 WHERE session_hash IN (?, ?) AND is_owner = 0`
+      ).bind(primaryHash, fallbackHash),
     ]);
     migratedEvents = Number((batchRes[2] && batchRes[2].meta && batchRes[2].meta.changes) || 0);
     migratedWaitlist = Number((batchRes[5] && batchRes[5].meta && batchRes[5].meta.changes) || 0);
+    migratedDwell = Number((batchRes[6] && batchRes[6].meta && batchRes[6].meta.changes) || 0);
     await recomputeVisitorTrackTotals(env.DB, affectedTrackIds);
   } else {
     await env.DB.prepare(`DELETE FROM music_map_owner_sessions WHERE session_hash IN (?, ?)`).bind(
@@ -2140,6 +2177,7 @@ async function handleEnrollOwnerSession(request, env, corsHeaders) {
   }
 
   popularCache.clear();
+  dwellCache.clear();
 
   return jsonResponse(
     {
@@ -2147,6 +2185,7 @@ async function handleEnrollOwnerSession(request, env, corsHeaders) {
       is_owner: Boolean(targetIsOwner),
       migrated_events: migratedEvents,
       migrated_waitlist: migratedWaitlist,
+      migrated_dwell: migratedDwell,
       affected_tracks: affectedTrackIds.length,
     },
     200,
@@ -2183,6 +2222,10 @@ async function handlePurgeOwnSession(request, env, corsHeaders) {
       `star:${fallbackHash}:%`,
       `download:${fallbackHash}:%`
     ),
+    env.DB.prepare(`DELETE FROM page_dwell_visits WHERE session_hash IN (?, ?)`).bind(
+      primaryHash,
+      fallbackHash
+    ),
   ];
 
   if (body && body.unenroll === true) {
@@ -2198,17 +2241,20 @@ async function handlePurgeOwnSession(request, env, corsHeaders) {
   const deletedStars = Number((delBatch[0] && delBatch[0].meta && delBatch[0].meta.changes) || 0);
   const deletedListeners = Number((delBatch[1] && delBatch[1].meta && delBatch[1].meta.changes) || 0);
   const deletedEvents = Number((delBatch[2] && delBatch[2].meta && delBatch[2].meta.changes) || 0);
+  const deletedDwell = Number((delBatch[4] && delBatch[4].meta && delBatch[4].meta.changes) || 0);
 
   await recomputeVisitorTrackTotals(env.DB, affectedTrackIds);
   popularCache.clear();
+  dwellCache.clear();
 
   return jsonResponse(
     {
       ok: true,
-      purged: deletedEvents + deletedStars + deletedListeners > 0,
+      purged: deletedEvents + deletedStars + deletedListeners + deletedDwell > 0,
       deleted_events: deletedEvents,
       deleted_stars: deletedStars,
       deleted_listeners: deletedListeners,
+      deleted_dwell: deletedDwell,
       affected_tracks: affectedTrackIds.length,
     },
     200,
@@ -3198,6 +3244,556 @@ async function handleGetSanghaWaitlist(request, url, env, corsHeaders) {
   );
 }
 
+const CANONICAL_GHIO_PROJECTS = {
+  "/music-map": { path: "/music-map", title: "Music Map" },
+  "/groove-explorer": { path: "/groove-explorer", title: "Groove Explorer" },
+  "/sangha-looper": { path: "/Sangha-Looper", title: "Sangha-Looper" },
+  "/crystal-transformer": { path: "/crystal-transformer", title: "Crystal Transformer" },
+  "/lifesim": { path: "/LifeSim", title: "LifeSim" },
+  "/hybridizer": { path: "/hybridizer", title: "Hybridizer" },
+  "/enso-soundscapes": { path: "/Enso-Soundscapes", title: "Enso-Soundscapes" },
+  "/prismata-ui": { path: "/Prismata-UI", title: "Prismata-UI" },
+  "/film-lab": { path: "/film-lab", title: "Film Lab" },
+  "/sprig": { path: "/sprig", title: "Sprig" },
+  "/design": { path: "/design", title: "Design" },
+};
+
+function normalizeDwellSite(rawSite, origin, referer, env) {
+  const candidates = [rawSite];
+  for (const hdr of [origin, referer]) {
+    if (hdr) {
+      try {
+        candidates.push(new URL(hdr).hostname);
+      } catch (_) {}
+    }
+  }
+  for (const raw of candidates) {
+    const s = String(raw || "").trim().toLowerCase().replace(/^www\./, "");
+    if (!s) continue;
+    if (s === "billtribble" || s === "billtribble.github.io") return "billtribble.github.io";
+    if (s === "billtribble-com" || s === "billtribble.com") return "billtribble.com";
+    if (s === "awake-in" || s === "awake-in.com") return "awake-in.com";
+    if (
+      (env.ALLOW_LOCALHOST_ORIGIN === "1" || env.DEV_OUTBOX_ENABLED === "1") &&
+      (s === "localhost" || s === "127.0.0.1")
+    ) {
+      return "billtribble.github.io";
+    }
+  }
+  return "";
+}
+
+function normalizeDwellPage(site, rawPath, rawTitle) {
+  let clean = stripCrLf(rawPath || "/", 180)
+    .split("?")[0]
+    .split("#")[0]
+    .replace(/\\/g, "/")
+    .replace(/\/{2,}/g, "/")
+    .trim();
+  if (!clean.startsWith("/")) clean = "/" + clean;
+  clean = clean.replace(/\/index\.html?$/i, "/").replace(/\.html?$/i, "");
+  if (clean.length > 1 && clean.endsWith("/")) clean = clean.slice(0, -1);
+  if (!clean) clean = "/";
+
+  let lower = clean.toLowerCase();
+  if (
+    lower === "/stats" ||
+    lower.startsWith("/stats/") ||
+    lower === "/review-sketches" ||
+    lower.startsWith("/review-sketches/")
+  ) {
+    return { excluded: true };
+  }
+
+  if (site === "billtribble.github.io") {
+    for (const prefix of Object.keys(CANONICAL_GHIO_PROJECTS)) {
+      if (lower === prefix || lower.startsWith(prefix + "/")) {
+        const meta = CANONICAL_GHIO_PROJECTS[prefix];
+        return {
+          excluded: false,
+          pageKey: `${site}${prefix}`,
+          pagePath: meta.path,
+          pageTitle: meta.title,
+        };
+      }
+    }
+    if (lower === "/") {
+      return {
+        excluded: false,
+        pageKey: `${site}/`,
+        pagePath: "/",
+        pageTitle: "GitHub projects home",
+      };
+    }
+  } else if (lower === "/") {
+    return {
+      excluded: false,
+      pageKey: `${site}/`,
+      pagePath: "/",
+      pageTitle: `${site} home`,
+    };
+  }
+
+  let title = stripCrLf(rawTitle, 140);
+  if (title) {
+    title = title.split(" — ")[0].split(" – ")[0].split(" · ")[0].trim();
+  }
+  if (!title) {
+    title = clean === "/" ? `${site} home` : clean.replace(/^\//, "");
+  }
+
+  return {
+    excluded: false,
+    pageKey: `${site}${lower}`,
+    pagePath: clean,
+    pageTitle: title.slice(0, 120),
+  };
+}
+
+function computeMedianSorted(sortedNums) {
+  const n = sortedNums.length;
+  if (!n) return 0;
+  const mid = Math.floor(n / 2);
+  const val = n % 2 === 1 ? sortedNums[mid] : (sortedNums[mid - 1] + sortedNums[mid]) * 0.5;
+  return Math.round(val * 100) / 100;
+}
+
+async function handlePostDwell(request, env, corsHeaders) {
+  const contentLength = Number(request.headers.get("content-length") || 0);
+  if (contentLength > 4096) {
+    return jsonResponse({ ok: false, error: "Payload too large" }, 413, corsHeaders);
+  }
+
+  let body;
+  try {
+    const rawText = await request.text();
+    if (!rawText || rawText.length > 4096) {
+      return jsonResponse({ ok: false, error: "Invalid payload size" }, 400, corsHeaders);
+    }
+    body = JSON.parse(rawText);
+  } catch (_) {
+    return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400, corsHeaders);
+  }
+
+  const ua = request.headers.get("user-agent") || "";
+  const allowLocalTestBot =
+    (env.ALLOW_LOCALHOST_ORIGIN === "1" || env.DEV_OUTBOX_ENABLED === "1") &&
+    Boolean(body && body.allow_test_bot === true);
+  if (BOT_UA_RE.test(ua) && !allowLocalTestBot) {
+    return jsonResponse({ ok: true, ignored: "bot" }, 200, corsHeaders);
+  }
+
+  const visitId = stripCrLf(body && body.visit_id, 80);
+  if (!visitId || !VISIT_ID_RE.test(visitId) || visitId.startsWith("mm_hist:")) {
+    return jsonResponse({ ok: false, error: "Invalid visit_id" }, 400, corsHeaders);
+  }
+
+  const origin = request.headers.get("origin") || "";
+  const referer = request.headers.get("referer") || "";
+  const site = normalizeDwellSite(body && body.site, origin, referer, env);
+  if (!site) {
+    return jsonResponse({ ok: false, error: "Invalid site" }, 400, corsHeaders);
+  }
+
+  const pageNorm = normalizeDwellPage(site, body && (body.path || body.page_path), body && body.title);
+  if (pageNorm.excluded) {
+    return jsonResponse({ ok: true, ignored: "excluded_path" }, 200, corsHeaders);
+  }
+
+  const rawDwell = Number(body && body.dwell_sec);
+  if (!Number.isFinite(rawDwell) || rawDwell < 0) {
+    return jsonResponse({ ok: false, error: "Invalid dwell_sec" }, 400, corsHeaders);
+  }
+  const dwellSec = Math.round(Math.max(0, Math.min(14400, rawDwell)) * 100) / 100;
+
+  const ipRaw = request.headers.get("cf-connecting-ip") || "0.0.0.0";
+  const salt = String(env.IP_HASH_SALT || "btmm-d1-default-salt-v1");
+  const ipHash = await sha256Hex(`${salt}:ip:${ipRaw}`, 20);
+
+  const rawSessionId = stripCrLf((body && (body.session_id || body.visitor_seed)) || "", 128);
+  let sessionHash = "";
+  let fallbackSessionHash = "";
+  if (rawSessionId && VISITOR_SEED_RE.test(rawSessionId)) {
+    const domainInput = `btmm-session-v1:${rawSessionId}`;
+    sessionHash = (await sha256Hex(domainInput, 24)).toLowerCase();
+    fallbackSessionHash = fallbackHash24(domainInput).toLowerCase();
+  } else {
+    const explicitHash = stripCrLf((body && body.session_hash) || "", 64).toLowerCase();
+    if (SESSION_HASH_RE.test(explicitHash)) {
+      sessionHash = explicitHash;
+      fallbackSessionHash = explicitHash;
+    } else {
+      sessionHash = (await sha256Hex(`${salt}:sess:${ipRaw}:${ua}`, 24)).toLowerCase();
+      fallbackSessionHash = sessionHash;
+    }
+  }
+
+  const cfCountry = stripCrLf(
+    (request.cf && request.cf.country) || request.headers.get("cf-ipcountry") || "",
+    8
+  ).toUpperCase();
+  const country = cfCountry && cfCountry !== "XX" ? cfCountry : "";
+  const clientReferrer = stripCrLf((body && body.referrer) || "", 240);
+
+  const nowDate = new Date();
+  const nowIso = nowDate.toISOString().replace(/\.\d{3}Z$/, "Z");
+  const oneMinAgoIso = new Date(nowDate.getTime() - 60 * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+
+  const [existingVisit, enrolledOwnerRow] = await Promise.all([
+    env.DB.prepare(`SELECT session_hash, dwell_sec, is_owner FROM page_dwell_visits WHERE visit_id = ? LIMIT 1`)
+      .bind(visitId)
+      .first(),
+    env.DB.prepare(`SELECT 1 AS ok FROM music_map_owner_sessions WHERE session_hash IN (?, ?) LIMIT 1`)
+      .bind(sessionHash, fallbackSessionHash)
+      .first(),
+  ]);
+
+  const isOwnerRow = Boolean(body && body.is_owner) || Boolean(enrolledOwnerRow) ? 1 : 0;
+
+  if (existingVisit) {
+    const prevOwnerSession = String(existingVisit.session_hash || "");
+    if (prevOwnerSession !== sessionHash && prevOwnerSession !== fallbackSessionHash) {
+      return jsonResponse({ ok: false, error: "Session mismatch for visit_id" }, 403, corsHeaders);
+    }
+    const nextSec = Math.max(Number(existingVisit.dwell_sec || 0), dwellSec);
+    const effectiveOwner = Number(existingVisit.is_owner || 0) === 1 || isOwnerRow === 1 ? 1 : 0;
+    if (nextSec > Number(existingVisit.dwell_sec || 0) || effectiveOwner > Number(existingVisit.is_owner || 0)) {
+      await env.DB.prepare(
+        `UPDATE page_dwell_visits
+         SET dwell_sec = ?, is_owner = ?, updated_at = ?
+         WHERE visit_id = ? AND session_hash = ?`
+      )
+        .bind(nextSec, effectiveOwner, nowIso, visitId, prevOwnerSession)
+        .run();
+      dwellCache.clear();
+    }
+    return jsonResponse(
+      {
+        ok: true,
+        visit_id: visitId,
+        dwell_sec: nextSec,
+        is_owner: Boolean(effectiveOwner),
+        updated: true,
+      },
+      200,
+      corsHeaders
+    );
+  }
+
+  const rateRow = await env.DB.prepare(
+    `SELECT COUNT(*) AS cnt FROM page_dwell_visits WHERE ip_hash = ? AND created_at >= ?`
+  )
+    .bind(ipHash, oneMinAgoIso)
+    .first();
+  if (Number((rateRow && rateRow.cnt) || 0) >= IP_DWELL_NEW_VISITS_PER_MIN_CAP) {
+    return jsonResponse({ ok: false, error: "Rate limit exceeded" }, 429, corsHeaders);
+  }
+
+  await env.DB.prepare(
+    `INSERT INTO page_dwell_visits (
+       visit_id, site, page_key, page_path, page_title, dwell_sec, source_kind,
+       session_hash, is_owner, ip_hash, country, referrer, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, 'beacon', ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(visit_id) DO UPDATE SET
+       dwell_sec = MAX(page_dwell_visits.dwell_sec, excluded.dwell_sec),
+       is_owner = MAX(page_dwell_visits.is_owner, excluded.is_owner),
+       page_title = CASE WHEN page_dwell_visits.page_title = '' THEN excluded.page_title ELSE page_dwell_visits.page_title END,
+       updated_at = excluded.updated_at
+     WHERE page_dwell_visits.session_hash = excluded.session_hash`
+  )
+    .bind(
+      visitId,
+      site,
+      pageNorm.pageKey,
+      pageNorm.pagePath,
+      pageNorm.pageTitle,
+      dwellSec,
+      sessionHash,
+      isOwnerRow,
+      ipHash,
+      country,
+      clientReferrer,
+      nowIso,
+      nowIso
+    )
+    .run();
+
+  dwellCache.clear();
+
+  return jsonResponse(
+    {
+      ok: true,
+      visit_id: visitId,
+      site,
+      page_key: pageNorm.pageKey,
+      dwell_sec: dwellSec,
+      is_owner: Boolean(isOwnerRow),
+      updated: false,
+    },
+    200,
+    corsHeaders
+  );
+}
+
+async function handleGetDwell(request, url, env, corsHeaders) {
+  const audience = normalizeAudience(url.searchParams.get("audience"));
+  const isOwnerVal = audience === "owner" ? 1 : 0;
+  const rangeKey = normalizeRangeKey(url.searchParams.get("range"));
+  const bypassCache =
+    url.searchParams.get("fresh") === "1" ||
+    /(no-cache|no-store)/i.test(request.headers.get("cache-control") || "");
+
+  const cacheKey = `${audience}:${rangeKey}`;
+  const nowMs = Date.now();
+  if (!bypassCache && dwellCache.has(cacheKey)) {
+    const hit = dwellCache.get(cacheKey);
+    if (nowMs - hit.cachedAtMs < DWELL_CACHE_TTL_MS) {
+      return jsonResponse(hit.payload, 200, corsHeaders);
+    }
+    dwellCache.delete(cacheKey);
+  }
+
+  const sinceIso = rangeToSinceIso(rangeKey);
+  const generatedAt = new Date(nowMs).toISOString().replace(/\.\d{3}Z$/, "Z");
+
+  const [siteAggRes, pageAggRes, sampleRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT
+         site,
+         COUNT(*) AS total_visits,
+         SUM(CASE WHEN dwell_sec < 5 THEN 1 ELSE 0 END) AS bounce_lt_5s,
+         SUM(CASE WHEN dwell_sec >= 5 AND dwell_sec < 30 THEN 1 ELSE 0 END) AS short_5_30s,
+         SUM(CASE WHEN dwell_sec >= 30 AND dwell_sec < 120 THEN 1 ELSE 0 END) AS engaged_30_120s,
+         SUM(CASE WHEN dwell_sec >= 120 THEN 1 ELSE 0 END) AS deep_120s_plus,
+         ROUND(COALESCE(SUM(dwell_sec), 0), 2) AS total_dwell_sec,
+         SUM(CASE WHEN source_kind = 'beacon' THEN 1 ELSE 0 END) AS beacon_visits,
+         SUM(CASE WHEN source_kind != 'beacon' THEN 1 ELSE 0 END) AS backfilled_visits
+       FROM page_dwell_visits
+       WHERE is_owner = ? AND created_at >= ?
+       GROUP BY site`
+    )
+      .bind(isOwnerVal, sinceIso)
+      .all(),
+    env.DB.prepare(
+      `SELECT
+         site,
+         page_key,
+         MAX(page_path) AS page_path,
+         MAX(page_title) AS page_title,
+         COUNT(*) AS total_visits,
+         SUM(CASE WHEN dwell_sec < 5 THEN 1 ELSE 0 END) AS bounce_lt_5s,
+         SUM(CASE WHEN dwell_sec >= 5 AND dwell_sec < 30 THEN 1 ELSE 0 END) AS short_5_30s,
+         SUM(CASE WHEN dwell_sec >= 30 AND dwell_sec < 120 THEN 1 ELSE 0 END) AS engaged_30_120s,
+         SUM(CASE WHEN dwell_sec >= 120 THEN 1 ELSE 0 END) AS deep_120s_plus,
+         ROUND(COALESCE(SUM(dwell_sec), 0), 2) AS total_dwell_sec,
+         ROUND(COALESCE(AVG(dwell_sec), 0), 2) AS avg_dwell_sec,
+         SUM(CASE WHEN source_kind = 'beacon' THEN 1 ELSE 0 END) AS beacon_visits,
+         SUM(CASE WHEN source_kind != 'beacon' THEN 1 ELSE 0 END) AS backfilled_visits
+       FROM page_dwell_visits
+       WHERE is_owner = ? AND created_at >= ?
+       GROUP BY site, page_key
+       ORDER BY total_visits DESC, total_dwell_sec DESC
+       LIMIT 100`
+    )
+      .bind(isOwnerVal, sinceIso)
+      .all(),
+    env.DB.prepare(
+      `SELECT site, page_key, dwell_sec
+       FROM page_dwell_visits
+       WHERE is_owner = ? AND created_at >= ?
+       ORDER BY created_at DESC
+       LIMIT 10000`
+    )
+      .bind(isOwnerVal, sinceIso)
+      .all(),
+  ]);
+
+  const allSamples = [];
+  const samplesBySite = new Map();
+  const samplesByPage = new Map();
+
+  for (const r of (sampleRes && sampleRes.results) || []) {
+    const sec = Number(r.dwell_sec || 0);
+    if (!Number.isFinite(sec) || sec < 0) continue;
+    allSamples.push(sec);
+    const sKey = String(r.site || "");
+    const pKey = String(r.page_key || "");
+    if (!samplesBySite.has(sKey)) samplesBySite.set(sKey, []);
+    samplesBySite.get(sKey).push(sec);
+    if (!samplesByPage.has(pKey)) samplesByPage.set(pKey, []);
+    samplesByPage.get(pKey).push(sec);
+  }
+
+  allSamples.sort((a, b) => a - b);
+  for (const arr of samplesBySite.values()) arr.sort((a, b) => a - b);
+  for (const arr of samplesByPage.values()) arr.sort((a, b) => a - b);
+
+  const overallBuckets = {
+    bounce_lt_5s: 0,
+    short_5_30s: 0,
+    engaged_30_120s: 0,
+    deep_120s_plus: 0,
+  };
+  let totalVisits = 0;
+  let totalDwellSec = 0;
+  let beaconVisits = 0;
+  let backfilledVisits = 0;
+
+  const siteAccum = new Map();
+  for (const knownSite of ["billtribble.github.io", "billtribble.com", "awake-in.com"]) {
+    siteAccum.set(knownSite, {
+      site: knownSite,
+      total_visits: 0,
+      total_dwell_sec: 0,
+      avg_dwell_sec: 0,
+      median_dwell_sec: 0,
+      bounce_rate_pct: 0,
+      engaged_30s_plus_pct: 0,
+      beacon_visits: 0,
+      backfilled_visits: 0,
+      buckets: {
+        bounce_lt_5s: 0,
+        short_5_30s: 0,
+        engaged_30_120s: 0,
+        deep_120s_plus: 0,
+      },
+    });
+  }
+
+  for (const sr of (siteAggRes && siteAggRes.results) || []) {
+    const site = String(sr.site || "billtribble.github.io");
+    const visits = Number(sr.total_visits || 0);
+    const b0 = Number(sr.bounce_lt_5s || 0);
+    const b1 = Number(sr.short_5_30s || 0);
+    const b2 = Number(sr.engaged_30_120s || 0);
+    const b3 = Number(sr.deep_120s_plus || 0);
+    const sumSec = Math.round(Number(sr.total_dwell_sec || 0) * 100) / 100;
+    const bcn = Number(sr.beacon_visits || 0);
+    const bkf = Number(sr.backfilled_visits || 0);
+
+    totalVisits += visits;
+    totalDwellSec += sumSec;
+    beaconVisits += bcn;
+    backfilledVisits += bkf;
+    overallBuckets.bounce_lt_5s += b0;
+    overallBuckets.short_5_30s += b1;
+    overallBuckets.engaged_30_120s += b2;
+    overallBuckets.deep_120s_plus += b3;
+
+    if (!siteAccum.has(site)) {
+      siteAccum.set(site, {
+        site,
+        total_visits: 0,
+        total_dwell_sec: 0,
+        avg_dwell_sec: 0,
+        median_dwell_sec: 0,
+        bounce_rate_pct: 0,
+        engaged_30s_plus_pct: 0,
+        beacon_visits: 0,
+        backfilled_visits: 0,
+        buckets: {
+          bounce_lt_5s: 0,
+          short_5_30s: 0,
+          engaged_30_120s: 0,
+          deep_120s_plus: 0,
+        },
+      });
+    }
+    const sa = siteAccum.get(site);
+    sa.total_visits += visits;
+    sa.total_dwell_sec = Math.round((sa.total_dwell_sec + sumSec) * 100) / 100;
+    sa.beacon_visits += bcn;
+    sa.backfilled_visits += bkf;
+    sa.buckets.bounce_lt_5s += b0;
+    sa.buckets.short_5_30s += b1;
+    sa.buckets.engaged_30_120s += b2;
+    sa.buckets.deep_120s_plus += b3;
+  }
+
+  const byPage = ((pageAggRes && pageAggRes.results) || []).map((r) => {
+    const site = String(r.site || "billtribble.github.io");
+    const pageKey = String(r.page_key || `${site}/`);
+    const pagePath = String(r.page_path || "/");
+    const pageTitle = String(r.page_title || pagePath);
+    const visits = Number(r.total_visits || 0);
+    const b0 = Number(r.bounce_lt_5s || 0);
+    const b1 = Number(r.short_5_30s || 0);
+    const b2 = Number(r.engaged_30_120s || 0);
+    const b3 = Number(r.deep_120s_plus || 0);
+    const sumSec = Math.round(Number(r.total_dwell_sec || 0) * 100) / 100;
+    const avgSec = visits > 0 ? Math.round((sumSec / visits) * 10) / 10 : 0;
+    const medSec = computeMedianSorted(samplesByPage.get(pageKey) || []);
+    const bcn = Number(r.beacon_visits || 0);
+    const bkf = Number(r.backfilled_visits || 0);
+
+    const safeUrl = `https://${site}${pagePath.startsWith("/") ? pagePath : "/" + pagePath}`;
+    return {
+      site,
+      page_key: pageKey,
+      page_path: pagePath,
+      page_title: pageTitle,
+      url: safeUrl,
+      total_visits: visits,
+      total_dwell_sec: sumSec,
+      avg_dwell_sec: avgSec,
+      median_dwell_sec: medSec,
+      bounce_rate_pct: visits > 0 ? Math.round((b0 / visits) * 1000) / 10 : 0,
+      engaged_30s_plus_pct: visits > 0 ? Math.round(((b2 + b3) / visits) * 1000) / 10 : 0,
+      beacon_visits: bcn,
+      backfilled_visits: bkf,
+      buckets: {
+        bounce_lt_5s: b0,
+        short_5_30s: b1,
+        engaged_30_120s: b2,
+        deep_120s_plus: b3,
+      },
+    };
+  });
+
+  const bySite = {};
+  for (const [siteKey, sa] of siteAccum.entries()) {
+    const v = sa.total_visits;
+    sa.avg_dwell_sec = v > 0 ? Math.round((sa.total_dwell_sec / v) * 10) / 10 : 0;
+    sa.median_dwell_sec = computeMedianSorted(samplesBySite.get(siteKey) || []);
+    sa.bounce_rate_pct = v > 0 ? Math.round((sa.buckets.bounce_lt_5s / v) * 1000) / 10 : 0;
+    sa.engaged_30s_plus_pct =
+      v > 0
+        ? Math.round(((sa.buckets.engaged_30_120s + sa.buckets.deep_120s_plus) / v) * 1000) / 10
+        : 0;
+    bySite[siteKey] = sa;
+  }
+
+  const roundedTotalSec = Math.round(totalDwellSec * 100) / 100;
+  const payload = {
+    ok: true,
+    audience,
+    range: rangeKey,
+    generated_at: generatedAt,
+    summary: {
+      total_visits: totalVisits,
+      total_dwell_sec: roundedTotalSec,
+      avg_dwell_sec: totalVisits > 0 ? Math.round((roundedTotalSec / totalVisits) * 10) / 10 : 0,
+      median_dwell_sec: computeMedianSorted(allSamples),
+      bounce_rate_pct:
+        totalVisits > 0 ? Math.round((overallBuckets.bounce_lt_5s / totalVisits) * 1000) / 10 : 0,
+      engaged_30s_plus_pct:
+        totalVisits > 0
+          ? Math.round(
+              ((overallBuckets.engaged_30_120s + overallBuckets.deep_120s_plus) / totalVisits) * 1000
+            ) / 10
+          : 0,
+      beacon_visits: beaconVisits,
+      backfilled_visits: backfilledVisits,
+    },
+    buckets: overallBuckets,
+    by_site: bySite,
+    by_page: byPage,
+  };
+
+  dwellCache.set(cacheKey, { cachedAtMs: nowMs, payload });
+  return jsonResponse(payload, 200, corsHeaders);
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -3281,6 +3877,15 @@ export default {
     if (url.pathname === "/api/sangha-waitlist" && request.method === "GET") {
       scheduleSanghaWaitlistFlush(env, ctx);
       return handleGetSanghaWaitlist(request, url, env, corsHeaders);
+    }
+
+    if (url.pathname === "/api/dwell" && request.method === "POST") {
+      return handlePostDwell(request, env, corsHeaders);
+    }
+
+    if (url.pathname === "/api/dwell" && request.method === "GET") {
+      scheduleSanghaWaitlistFlush(env, ctx);
+      return handleGetDwell(request, url, env, corsHeaders);
     }
 
     return jsonResponse({ ok: false, error: "Not found" }, 404, corsHeaders);

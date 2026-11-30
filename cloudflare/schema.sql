@@ -130,5 +130,29 @@ CREATE INDEX IF NOT EXISTS idx_sangha_waitlist_owner_created ON sangha_waitlist(
 CREATE INDEX IF NOT EXISTS idx_sangha_waitlist_ip_created ON sangha_waitlist(ip_hash, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sangha_waitlist_pending_notify ON sangha_waitlist(notified_at, created_at);
 
+CREATE TABLE IF NOT EXISTS page_dwell_visits (
+  visit_id TEXT PRIMARY KEY,
+  site TEXT NOT NULL,
+  page_key TEXT NOT NULL,
+  page_path TEXT NOT NULL,
+  page_title TEXT NOT NULL DEFAULT '',
+  dwell_sec REAL NOT NULL DEFAULT 0,
+  source_kind TEXT NOT NULL DEFAULT 'beacon',
+  session_hash TEXT NOT NULL,
+  is_owner INTEGER NOT NULL DEFAULT 0,
+  ip_hash TEXT NOT NULL DEFAULT '',
+  country TEXT NOT NULL DEFAULT '',
+  referrer TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_dwell_owner_created ON page_dwell_visits(is_owner, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dwell_site_owner_created ON page_dwell_visits(site, is_owner, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dwell_page_owner_created ON page_dwell_visits(page_key, is_owner, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dwell_session ON page_dwell_visits(session_hash);
+CREATE INDEX IF NOT EXISTS idx_dwell_ip_updated ON page_dwell_visits(ip_hash, updated_at DESC);
+
+
 
 

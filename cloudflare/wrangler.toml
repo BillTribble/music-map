@@ -5,7 +5,7 @@ compatibility_flags = ["nodejs_compat"]
 
 [vars]
 MUSIC_MAP_BASE_URL = "https://billtribble.github.io/music-map/"
-ALLOWED_ORIGINS = "https://billtribble.github.io,https://billtribble.com,https://www.billtribble.com"
+ALLOWED_ORIGINS = "https://billtribble.github.io,https://billtribble.com,https://www.billtribble.com,https://awake-in.com,https://www.awake-in.com"
 GITHUB_DISPATCH_REPO = "BillTribble/music-map-notifications"
 
 [triggers]
