@@ -319,6 +319,25 @@ async function ensureSchema(db) {
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_dwell_page_owner_created ON page_dwell_visits(page_key, is_owner, created_at DESC)`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_dwell_session ON page_dwell_visits(session_hash)`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_dwell_ip_updated ON page_dwell_visits(ip_hash, updated_at DESC)`),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS groove_explorer_waitlist (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        email_norm TEXT NOT NULL UNIQUE,
+        email_raw TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'groove-explorer',
+        session_hash TEXT NOT NULL DEFAULT '',
+        ip_hash TEXT NOT NULL DEFAULT '',
+        country TEXT NOT NULL DEFAULT '',
+        is_owner INTEGER NOT NULL DEFAULT 0,
+        unsubscribe_token TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+        notified_at TEXT DEFAULT NULL
+      )
+    `),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_ge_waitlist_created ON groove_explorer_waitlist(created_at DESC, id DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_ge_waitlist_owner_created ON groove_explorer_waitlist(is_owner, created_at DESC, id DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_ge_waitlist_ip_created ON groove_explorer_waitlist(ip_hash, created_at DESC)`),
   ]);
 
   // Self-heal any legacy v1/v3 tables missing 'play' CHECK, play rollups, or 'is_owner' partitioning
@@ -2164,9 +2183,14 @@ async function handleEnrollOwnerSession(request, env, corsHeaders) {
       env.DB.prepare(
         `UPDATE page_dwell_visits SET is_owner = 1 WHERE session_hash IN (?, ?) AND is_owner = 0`
       ).bind(primaryHash, fallbackHash),
+      env.DB.prepare(
+        `UPDATE groove_explorer_waitlist SET is_owner = 1 WHERE session_hash IN (?, ?) AND is_owner = 0`
+      ).bind(primaryHash, fallbackHash),
     ]);
     migratedEvents = Number((batchRes[2] && batchRes[2].meta && batchRes[2].meta.changes) || 0);
-    migratedWaitlist = Number((batchRes[5] && batchRes[5].meta && batchRes[5].meta.changes) || 0);
+    migratedWaitlist =
+      Number((batchRes[5] && batchRes[5].meta && batchRes[5].meta.changes) || 0) +
+      Number((batchRes[7] && batchRes[7].meta && batchRes[7].meta.changes) || 0);
     migratedDwell = Number((batchRes[6] && batchRes[6].meta && batchRes[6].meta.changes) || 0);
     await recomputeVisitorTrackTotals(env.DB, affectedTrackIds);
   } else {
@@ -3244,6 +3268,423 @@ async function handleGetSanghaWaitlist(request, url, env, corsHeaders) {
   );
 }
 
+// ----------------------------------------------------------------------------
+// Groove Explorer Max for Live Waitlist (/api/groove-explorer-interest & /api/groove-explorer-waitlist)
+// ----------------------------------------------------------------------------
+const GROOVE_EXPLORER_IP_HOURLY_SIGNUP_CAP = 5;
+
+function buildGrooveExplorerWaitlistEmail(rec) {
+  const ownerPrefix = rec.is_owner ? "[Owner test] " : "";
+  const subject = `${ownerPrefix}✉ Groove Explorer Max for Live: ${rec.email_raw}`;
+  const headline = `${ownerPrefix}New Groove Explorer Max for Live waitlist signup`;
+  const deepLink = "https://billtribble.github.io/groove-explorer/";
+  const statsUrl = "https://billtribble.github.io/stats/";
+  const replyMailtoHref = `mailto:${encodeURIComponent(rec.email_raw)}?subject=${encodeURIComponent(
+    "Groove Explorer — Max for Live Plugin"
+  )}`;
+
+  const text = [
+    headline,
+    `Subscriber: ${rec.email_raw}`,
+    `Audience: ${rec.is_owner ? "Owner test (is_owner=1)" : "Visitor"}`,
+    `Source: ${rec.source}`,
+    `Visitor waitlist total: ${rec.visitor_total}`,
+    `Country / Time: ${rec.country || "Unknown"} · ${rec.created_at}`,
+    `Stats: ${statsUrl}`,
+  ].join("\n");
+
+  const html = `<div style="font-family:Inter,system-ui,sans-serif;line-height:1.5;color:#1d1d1f">
+    <h2 style="margin:0 0 12px">${escHtml(headline)}</h2>
+    <p><strong>Subscriber:</strong> <a href="${escHtml(replyMailtoHref)}">${escHtml(rec.email_raw)}</a></p>
+    <p><strong>Audience:</strong> ${escHtml(rec.is_owner ? "Owner test (excluded from Visitor stats)" : "Visitor")}</p>
+    <p><strong>Visitor waitlist:</strong> ${Number(rec.visitor_total || 0)}</p>
+    <p><strong>Country · Time:</strong> ${escHtml(rec.country || "Unknown")} · ${escHtml(rec.created_at)}</p>
+    <p><a href="${escHtml(statsUrl)}">Open /stats/ Waitlist</a> · <a href="${escHtml(deepLink)}">Open Groove Explorer</a></p>
+  </div>`;
+
+  return {
+    dispatchEventType: "groove_explorer_waitlist",
+    subject,
+    headline,
+    deepLink,
+    statsUrl,
+    replyTo: rec.email_raw,
+    replyMailtoHref,
+    text,
+    html,
+    meta: {
+      event_type: "groove_explorer_waitlist",
+      email: rec.email_raw,
+      source: rec.source || "groove-explorer",
+      country: rec.country || "",
+      is_owner: rec.is_owner ? 1 : 0,
+      visitor_total: Number(rec.visitor_total || 0),
+      created_at: rec.created_at,
+    },
+  };
+}
+
+async function claimAndNotifyGrooveExplorerWaitlistRow(emailNorm, env, opts = {}) {
+  const nowDate = getNowDate(env, opts.nowMs);
+  const claimedIso = toIsoSec(nowDate);
+
+  const claimRes = await env.DB.prepare(
+    `UPDATE groove_explorer_waitlist
+     SET notified_at = ?
+     WHERE email_norm = ?
+       AND notified_at IS NULL`
+  )
+    .bind(claimedIso, emailNorm)
+    .run();
+
+  if (getD1Changes(claimRes) <= 0) {
+    return { claimed: false, delivered: false };
+  }
+
+  const [row, totalRow] = await Promise.all([
+    env.DB.prepare(
+      `SELECT id, email_norm, email_raw, source, country, is_owner, created_at
+       FROM groove_explorer_waitlist
+       WHERE email_norm = ?
+       LIMIT 1`
+    )
+      .bind(emailNorm)
+      .first(),
+    env.DB.prepare(`SELECT COUNT(*) AS cnt FROM groove_explorer_waitlist WHERE is_owner = 0`).first(),
+  ]);
+
+  if (!row) {
+    return { claimed: true, delivered: false };
+  }
+
+  const rec = {
+    email_norm: row.email_norm,
+    email_raw: row.email_raw,
+    source: row.source || "groove-explorer",
+    country: row.country || "",
+    is_owner: Number(row.is_owner || 0),
+    visitor_total: Number((totalRow && totalRow.cnt) || 0),
+    created_at: row.created_at,
+  };
+
+  let deliveryStatus = "";
+  let didDeliver = false;
+  try {
+    const mail = buildGrooveExplorerWaitlistEmail(rec);
+    deliveryStatus = await deliverEmailPayload(mail, env);
+    didDeliver = isSuccessfulDelivery(deliveryStatus);
+    if (env.DEV_OUTBOX_ENABLED === "1") {
+      devOutbox.push({
+        suppressed: false,
+        did_deliver: didDeliver,
+        delivery_status: deliveryStatus,
+        event_type: "groove_explorer_waitlist",
+        email: rec.email_raw,
+        is_owner: rec.is_owner ? 1 : 0,
+        subject: mail.subject,
+        created_at: rec.created_at,
+      });
+      if (devOutbox.length > 100) devOutbox.shift();
+    }
+  } catch (err) {
+    deliveryStatus = `exception:${String(err && err.message ? err.message : err).slice(0, 80)}`;
+    didDeliver = false;
+  }
+
+  if (!didDeliver) {
+    await env.DB.prepare(
+      `UPDATE groove_explorer_waitlist SET notified_at = NULL WHERE email_norm = ? AND notified_at = ?`
+    )
+      .bind(emailNorm, claimedIso)
+      .run();
+    return { claimed: true, delivered: false, deliveryStatus };
+  }
+
+  return { claimed: true, delivered: true, deliveryStatus };
+}
+
+async function flushDueGrooveExplorerWaitlistNotifications(env, nowOverrideMs) {
+  if (!env || !env.DB) return { checked: 0, sent: 0, failed: 0 };
+  await ensureSchema(env.DB);
+
+  const nowDate = getNowDate(env, nowOverrideMs);
+  const nowMs = nowDate.getTime();
+  const dueRes = await env.DB.prepare(
+    `SELECT email_norm
+     FROM groove_explorer_waitlist
+     WHERE notified_at IS NULL
+     ORDER BY created_at ASC, id ASC
+     LIMIT ?`
+  )
+    .bind(SANGHA_FLUSH_BATCH_LIMIT)
+    .all();
+
+  const candidates = (dueRes && dueRes.results) || [];
+  let sent = 0;
+  let failed = 0;
+  for (const row of candidates) {
+    if (!row || !row.email_norm) continue;
+    const res = await claimAndNotifyGrooveExplorerWaitlistRow(row.email_norm, env, { nowMs });
+    if (res.delivered) {
+      sent++;
+    } else if (res.claimed) {
+      failed++;
+    }
+  }
+  return { checked: candidates.length, sent, failed };
+}
+
+function scheduleGrooveExplorerWaitlistFlush(env, ctx) {
+  const work = flushDueGrooveExplorerWaitlistNotifications(env).catch(() => {});
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(work);
+  }
+  return work;
+}
+
+async function handlePostGrooveExplorerInterest(request, env, ctx, corsHeaders) {
+  const contentLength = Number(request.headers.get("content-length") || 0);
+  if (contentLength > 4096) {
+    return jsonResponse({ ok: false, error: "Payload too large" }, 413, corsHeaders);
+  }
+
+  let body;
+  try {
+    const rawText = await request.text();
+    if (rawText.length > 4096) {
+      return jsonResponse({ ok: false, error: "Payload too large" }, 413, corsHeaders);
+    }
+    body = JSON.parse(rawText);
+  } catch (_) {
+    return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400, corsHeaders);
+  }
+
+  // Silently 200-drop bots filling hidden honeypot fields
+  const honeypot = stripCrLf((body && (body.website || body.company)) || "", 200);
+  if (honeypot) {
+    return jsonResponse({ ok: true, status: "created" }, 200, corsHeaders);
+  }
+
+  const emailRaw = stripCrLf((body && body.email) || "", 254);
+  const emailNorm = emailRaw.toLowerCase();
+  const domainPart = emailNorm.split("@")[1] || "";
+  if (
+    !emailNorm ||
+    emailNorm.length > 254 ||
+    !SANGHA_EMAIL_RE.test(emailNorm) ||
+    domainPart.includes("..") ||
+    domainPart.startsWith(".") ||
+    domainPart.endsWith(".")
+  ) {
+    return jsonResponse({ ok: false, error: "Please enter a valid email address." }, 400, corsHeaders);
+  }
+
+  const nowDate = getNowDate(env);
+  const nowIso = toIsoSec(nowDate);
+  const source = stripCrLf((body && body.source) || "groove-explorer", 64) || "groove-explorer";
+  const ipRaw = request.headers.get("cf-connecting-ip") || "0.0.0.0";
+  const salt = String(env.IP_HASH_SALT || "btmm-d1-default-salt-v1");
+  const ipHash = await sha256Hex(`${salt}:ip:${ipRaw}`, 20);
+
+  let sessionHash = stripCrLf((body && body.session_hash) || "", 64).toLowerCase();
+  let fallbackSessHash = "";
+  const rawSeed = stripCrLf((body && (body.session_id || body.visitor_seed)) || "", 128);
+  if (rawSeed && VISITOR_SEED_RE.test(rawSeed)) {
+    const domainInput = `btmm-session-v1:${rawSeed}`;
+    sessionHash = (await sha256Hex(domainInput, 24)).toLowerCase();
+    fallbackSessHash = fallbackHash24(domainInput).toLowerCase();
+  } else if (!SESSION_HASH_RE.test(sessionHash)) {
+    const ua = request.headers.get("user-agent") || "";
+    sessionHash = await sha256Hex(`${salt}:sess:${ipRaw}:${ua}`, 24);
+  }
+
+  const cfCountry = stripCrLf(
+    (request.cf && request.cf.country) || request.headers.get("cf-ipcountry") || "",
+    8
+  ).toUpperCase();
+  const country = cfCountry && cfCountry !== "XX" ? cfCountry : "";
+
+  const enrolledOwnerRow = fallbackSessHash
+    ? await env.DB.prepare(
+        `SELECT 1 AS ok FROM music_map_owner_sessions WHERE session_hash IN (?, ?) LIMIT 1`
+      )
+        .bind(sessionHash, fallbackSessHash)
+        .first()
+    : await env.DB.prepare(
+        `SELECT 1 AS ok FROM music_map_owner_sessions WHERE session_hash = ? LIMIT 1`
+      )
+        .bind(sessionHash)
+        .first();
+
+  const clientOwnerFlag =
+    body && (body.is_owner === true || body.is_owner === 1 || body.is_owner === "1");
+  const isOwnerVal = clientOwnerFlag || Boolean(enrolledOwnerRow) ? 1 : 0;
+
+  const existing = await env.DB.prepare(
+    `SELECT id, is_owner, updated_at, notified_at FROM groove_explorer_waitlist WHERE email_norm = ? LIMIT 1`
+  )
+    .bind(emailNorm)
+    .first();
+
+  if (existing) {
+    // Duplicate email: never send a duplicate notification or leak prior signup state
+    const nextIsOwner = Number(existing.is_owner || 0) === 1 || isOwnerVal === 1 ? 1 : 0;
+    if (nextIsOwner !== Number(existing.is_owner || 0)) {
+      await env.DB.prepare(
+        `UPDATE groove_explorer_waitlist SET is_owner = ?, updated_at = ? WHERE id = ?`
+      )
+        .bind(nextIsOwner, nowIso, existing.id)
+        .run();
+    }
+    return jsonResponse({ ok: true, status: "created" }, 200, corsHeaders);
+  }
+
+  // Per-IP rate limit on new signups (max 5/hr per hashed IP)
+  const oneHourAgoIso = toIsoSec(new Date(nowDate.getTime() - 3600 * 1000));
+  const rateRow = await env.DB.prepare(
+    `SELECT COUNT(*) AS cnt FROM groove_explorer_waitlist WHERE ip_hash = ? AND created_at >= ?`
+  )
+    .bind(ipHash, oneHourAgoIso)
+    .first();
+  if (Number((rateRow && rateRow.cnt) || 0) >= GROOVE_EXPLORER_IP_HOURLY_SIGNUP_CAP) {
+    return jsonResponse(
+      { ok: false, error: "Too many signups from this network. Please try again later." },
+      429,
+      corsHeaders
+    );
+  }
+
+  const unsubscribeToken = randomHexToken(16);
+  const insRes = await env.DB.prepare(
+    `INSERT OR IGNORE INTO groove_explorer_waitlist (
+       email_norm, email_raw, source, session_hash, ip_hash, country,
+       is_owner, unsubscribe_token, created_at, updated_at, notified_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+  )
+    .bind(
+      emailNorm,
+      emailRaw,
+      source,
+      sessionHash,
+      ipHash,
+      country,
+      isOwnerVal,
+      unsubscribeToken,
+      nowIso,
+      nowIso
+    )
+    .run();
+
+  if (getD1Changes(insRes) > 0) {
+    const notifyTask = claimAndNotifyGrooveExplorerWaitlistRow(emailNorm, env, {
+      nowMs: nowDate.getTime(),
+    }).catch(() => {});
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(notifyTask);
+    } else {
+      await notifyTask;
+    }
+  }
+
+  return jsonResponse({ ok: true, status: "created" }, 200, corsHeaders);
+}
+
+async function handleGetGrooveExplorerWaitlist(request, url, env, corsHeaders) {
+  const auth = await verifyOwnerWaitlistAuth(request, env);
+  const requireAuth = url.searchParams.get("require_auth") === "1";
+
+  if (auth.provided && !auth.valid) {
+    return jsonResponse({ ok: false, error: "Unauthorized" }, 401, corsHeaders);
+  }
+  if (requireAuth && !auth.valid) {
+    return jsonResponse({ ok: false, error: "Owner authentication required" }, 401, corsHeaders);
+  }
+
+  const audience = normalizeAudience(url.searchParams.get("audience"));
+  const isOwnerVal = audience === "owner" ? 1 : 0;
+  const rangeKey = normalizeRangeKey(url.searchParams.get("range"));
+  const sinceIso = rangeToSinceIso(rangeKey);
+  const windowOnly = url.searchParams.get("window_only") === "1";
+  const generatedAt = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+
+  const [totalRow, winRow] = await Promise.all([
+    env.DB.prepare(`SELECT COUNT(*) AS cnt FROM groove_explorer_waitlist WHERE is_owner = ?`)
+      .bind(isOwnerVal)
+      .first(),
+    rangeKey === "all"
+      ? Promise.resolve(null)
+      : env.DB.prepare(
+          `SELECT COUNT(*) AS cnt FROM groove_explorer_waitlist WHERE is_owner = ? AND created_at >= ?`
+        )
+          .bind(isOwnerVal, sinceIso)
+          .first(),
+  ]);
+
+  const total = Number((totalRow && totalRow.cnt) || 0);
+  const windowCount = rangeKey === "all" ? total : Number((winRow && winRow.cnt) || 0);
+
+  // STRICT PII GATE: Unauthenticated callers NEVER receive raw email addresses
+  if (!auth.valid) {
+    return jsonResponse(
+      {
+        ok: true,
+        authenticated: false,
+        generated_at: generatedAt,
+        audience,
+        range: rangeKey,
+        total,
+        window_count: windowCount,
+      },
+      200,
+      corsHeaders
+    );
+  }
+
+  const signupsSql =
+    windowOnly && rangeKey !== "all"
+      ? `SELECT id, email_raw, source, country, is_owner, created_at, updated_at
+         FROM groove_explorer_waitlist
+         WHERE is_owner = ? AND created_at >= ?
+         ORDER BY created_at DESC, id DESC
+         LIMIT 500`
+      : `SELECT id, email_raw, source, country, is_owner, created_at, updated_at
+         FROM groove_explorer_waitlist
+         WHERE is_owner = ?
+         ORDER BY created_at DESC, id DESC
+         LIMIT 500`;
+
+  const rowsRes =
+    windowOnly && rangeKey !== "all"
+      ? await env.DB.prepare(signupsSql).bind(isOwnerVal, sinceIso).all()
+      : await env.DB.prepare(signupsSql).bind(isOwnerVal).all();
+
+  const signups = ((rowsRes && rowsRes.results) || []).map((r) => ({
+    id: Number(r.id),
+    email: r.email_raw,
+    source: r.source || "groove-explorer",
+    country: r.country || "",
+    is_owner: Number(r.is_owner || 0),
+    in_window: rangeKey === "all" ? true : String(r.created_at || "") >= sinceIso,
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+  }));
+
+  return jsonResponse(
+    {
+      ok: true,
+      authenticated: true,
+      generated_at: generatedAt,
+      audience,
+      range: rangeKey,
+      total,
+      window_count: windowCount,
+      signups,
+    },
+    200,
+    corsHeaders
+  );
+}
+
 const CANONICAL_GHIO_PROJECTS = {
   "/music-map": { path: "/music-map", title: "Music Map" },
   "/groove-explorer": { path: "/groove-explorer", title: "Groove Explorer" },
@@ -3879,6 +4320,20 @@ export default {
       return handleGetSanghaWaitlist(request, url, env, corsHeaders);
     }
 
+    if (
+      (url.pathname === "/api/groove-explorer-interest" ||
+        url.pathname === "/api/groove-explorer-waitlist") &&
+      request.method === "POST"
+    ) {
+      return handlePostGrooveExplorerInterest(request, env, ctx, corsHeaders);
+    }
+
+    if (url.pathname === "/api/groove-explorer-waitlist" && request.method === "GET") {
+      scheduleSanghaWaitlistFlush(env, ctx);
+      scheduleGrooveExplorerWaitlistFlush(env, ctx);
+      return handleGetGrooveExplorerWaitlist(request, url, env, corsHeaders);
+    }
+
     if (url.pathname === "/api/dwell" && request.method === "POST") {
       return handlePostDwell(request, env, corsHeaders);
     }
@@ -3901,7 +4356,10 @@ export default {
             event.scheduledTime > 0
           ? event.scheduledTime
           : Date.now();
-    const work = flushDueSanghaWaitlistNotifications(env, scheduledMs);
+    const work = Promise.all([
+      flushDueSanghaWaitlistNotifications(env, scheduledMs),
+      flushDueGrooveExplorerWaitlistNotifications(env, scheduledMs),
+    ]).then(([sangha, grooveExplorer]) => ({ sangha, grooveExplorer }));
     if (ctx && typeof ctx.waitUntil === "function") {
       ctx.waitUntil(work);
     }
@@ -3910,7 +4368,9 @@ export default {
 };
 
 export {
+  buildGrooveExplorerWaitlistEmail,
   buildSanghaWaitlistEmail,
   ensureSanghaWaitlistSchema,
+  flushDueGrooveExplorerWaitlistNotifications,
   flushDueSanghaWaitlistNotifications,
 };
