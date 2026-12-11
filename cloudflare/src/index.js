@@ -338,6 +338,21 @@ async function ensureSchema(db) {
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_ge_waitlist_created ON groove_explorer_waitlist(created_at DESC, id DESC)`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_ge_waitlist_owner_created ON groove_explorer_waitlist(is_owner, created_at DESC, id DESC)`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_ge_waitlist_ip_created ON groove_explorer_waitlist(ip_hash, created_at DESC)`),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS waitlist_button_clicks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        product TEXT NOT NULL CHECK (product IN ('groove_explorer', 'sangha')),
+        button_id TEXT NOT NULL DEFAULT '',
+        session_hash TEXT NOT NULL DEFAULT '',
+        ip_hash TEXT NOT NULL DEFAULT '',
+        country TEXT NOT NULL DEFAULT '',
+        is_owner INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+      )
+    `),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_wl_clicks_prod_owner_created ON waitlist_button_clicks(product, is_owner, created_at DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_wl_clicks_session ON waitlist_button_clicks(session_hash)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_wl_clicks_ip_created ON waitlist_button_clicks(ip_hash, created_at DESC)`),
   ]);
 
   // Self-heal any legacy v1/v3 tables missing 'play' CHECK, play rollups, or 'is_owner' partitioning
@@ -2157,6 +2172,7 @@ async function handleEnrollOwnerSession(request, env, corsHeaders) {
   let migratedEvents = 0;
   let migratedWaitlist = 0;
   let migratedDwell = 0;
+  let migratedClicks = 0;
   let affectedTrackIds = [];
 
   if (targetIsOwner === 1) {
@@ -2186,12 +2202,16 @@ async function handleEnrollOwnerSession(request, env, corsHeaders) {
       env.DB.prepare(
         `UPDATE groove_explorer_waitlist SET is_owner = 1 WHERE session_hash IN (?, ?) AND is_owner = 0`
       ).bind(primaryHash, fallbackHash),
+      env.DB.prepare(
+        `UPDATE waitlist_button_clicks SET is_owner = 1 WHERE session_hash IN (?, ?) AND is_owner = 0`
+      ).bind(primaryHash, fallbackHash),
     ]);
     migratedEvents = Number((batchRes[2] && batchRes[2].meta && batchRes[2].meta.changes) || 0);
     migratedWaitlist =
       Number((batchRes[5] && batchRes[5].meta && batchRes[5].meta.changes) || 0) +
       Number((batchRes[7] && batchRes[7].meta && batchRes[7].meta.changes) || 0);
     migratedDwell = Number((batchRes[6] && batchRes[6].meta && batchRes[6].meta.changes) || 0);
+    migratedClicks = Number((batchRes[8] && batchRes[8].meta && batchRes[8].meta.changes) || 0);
     await recomputeVisitorTrackTotals(env.DB, affectedTrackIds);
   } else {
     await env.DB.prepare(`DELETE FROM music_map_owner_sessions WHERE session_hash IN (?, ?)`).bind(
@@ -2210,6 +2230,7 @@ async function handleEnrollOwnerSession(request, env, corsHeaders) {
       migrated_events: migratedEvents,
       migrated_waitlist: migratedWaitlist,
       migrated_dwell: migratedDwell,
+      migrated_clicks: migratedClicks,
       affected_tracks: affectedTrackIds.length,
     },
     200,
@@ -2250,6 +2271,10 @@ async function handlePurgeOwnSession(request, env, corsHeaders) {
       primaryHash,
       fallbackHash
     ),
+    env.DB.prepare(`DELETE FROM waitlist_button_clicks WHERE session_hash IN (?, ?)`).bind(
+      primaryHash,
+      fallbackHash
+    ),
   ];
 
   if (body && body.unenroll === true) {
@@ -2266,6 +2291,7 @@ async function handlePurgeOwnSession(request, env, corsHeaders) {
   const deletedListeners = Number((delBatch[1] && delBatch[1].meta && delBatch[1].meta.changes) || 0);
   const deletedEvents = Number((delBatch[2] && delBatch[2].meta && delBatch[2].meta.changes) || 0);
   const deletedDwell = Number((delBatch[4] && delBatch[4].meta && delBatch[4].meta.changes) || 0);
+  const deletedClicks = Number((delBatch[5] && delBatch[5].meta && delBatch[5].meta.changes) || 0);
 
   await recomputeVisitorTrackTotals(env.DB, affectedTrackIds);
   popularCache.clear();
@@ -2274,11 +2300,12 @@ async function handlePurgeOwnSession(request, env, corsHeaders) {
   return jsonResponse(
     {
       ok: true,
-      purged: deletedEvents + deletedStars + deletedListeners + deletedDwell > 0,
+      purged: deletedEvents + deletedStars + deletedListeners + deletedDwell + deletedClicks > 0,
       deleted_events: deletedEvents,
       deleted_stars: deletedStars,
       deleted_listeners: deletedListeners,
       deleted_dwell: deletedDwell,
+      deleted_clicks: deletedClicks,
       affected_tracks: affectedTrackIds.length,
     },
     200,
@@ -3144,6 +3171,139 @@ function accumulatePlatformCounts(rows) {
   return out;
 }
 
+const WAITLIST_CLICK_IP_HOURLY_CAP = 60;
+const WAITLIST_CLICK_BUTTON_ID_RE = /^[a-zA-Z0-9_.:-]{0,64}$/;
+
+function normalizeWaitlistClickProduct(raw) {
+  const val = String(raw || "").trim().toLowerCase();
+  if (val === "groove_explorer" || val === "groove-explorer") return "groove_explorer";
+  if (val === "sangha" || val === "sangha-looper" || val === "sangha_looper") return "sangha";
+  return "";
+}
+
+function computeWaitlistConversionRate(signups, clicks) {
+  const s = Number(signups || 0);
+  const c = Number(clicks || 0);
+  if (!Number.isFinite(c) || c <= 0 || !Number.isFinite(s) || s < 0) return null;
+  return Math.round((s / c) * 1000) / 10;
+}
+
+async function queryWaitlistClickCounts(db, product, isOwnerVal, rangeKey, sinceIso) {
+  const [totalRow, winRow] = await Promise.all([
+    db
+      .prepare(`SELECT COUNT(*) AS cnt FROM waitlist_button_clicks WHERE product = ? AND is_owner = ?`)
+      .bind(product, isOwnerVal)
+      .first(),
+    rangeKey === "all"
+      ? Promise.resolve(null)
+      : db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM waitlist_button_clicks WHERE product = ? AND is_owner = ? AND created_at >= ?`
+          )
+          .bind(product, isOwnerVal, sinceIso)
+          .first(),
+  ]);
+  const clicksTotal = Number((totalRow && totalRow.cnt) || 0);
+  const clicksWindow = rangeKey === "all" ? clicksTotal : Number((winRow && winRow.cnt) || 0);
+  return { clicksTotal, clicksWindow };
+}
+
+async function handlePostWaitlistClick(request, env, corsHeaders) {
+  const contentLength = Number(request.headers.get("content-length") || 0);
+  if (contentLength > 2048) {
+    return jsonResponse({ ok: false, error: "Payload too large" }, 413, corsHeaders);
+  }
+
+  let body;
+  try {
+    const rawText = await request.text();
+    if (!rawText || rawText.length > 2048) {
+      return jsonResponse({ ok: false, error: "Invalid payload size" }, 400, corsHeaders);
+    }
+    body = JSON.parse(rawText);
+  } catch (_) {
+    return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400, corsHeaders);
+  }
+
+  const ua = request.headers.get("user-agent") || "";
+  const allowLocalTestBot =
+    (env.ALLOW_LOCALHOST_ORIGIN === "1" || env.DEV_OUTBOX_ENABLED === "1") &&
+    Boolean(body && body.allow_test_bot === true);
+  if (BOT_UA_RE.test(ua) && !allowLocalTestBot) {
+    return jsonResponse({ ok: true, ignored: "bot" }, 200, corsHeaders);
+  }
+
+  const product = normalizeWaitlistClickProduct(body && body.product);
+  if (!product) {
+    return jsonResponse({ ok: false, error: "Invalid product" }, 400, corsHeaders);
+  }
+
+  const rawButtonId = stripCrLf((body && body.button_id) || "", 64);
+  const buttonId = WAITLIST_CLICK_BUTTON_ID_RE.test(rawButtonId) ? rawButtonId : "";
+
+  const ipRaw = request.headers.get("cf-connecting-ip") || "0.0.0.0";
+  const salt = String(env.IP_HASH_SALT || "btmm-d1-default-salt-v1");
+  const ipHash = await sha256Hex(`${salt}:ip:${ipRaw}`, 20);
+
+  const rawSessionId = stripCrLf((body && (body.session_id || body.visitor_seed)) || "", 128);
+  let sessionHash = "";
+  let fallbackSessionHash = "";
+  if (rawSessionId && VISITOR_SEED_RE.test(rawSessionId)) {
+    const domainInput = `btmm-session-v1:${rawSessionId}`;
+    sessionHash = (await sha256Hex(domainInput, 24)).toLowerCase();
+    fallbackSessionHash = fallbackHash24(domainInput).toLowerCase();
+  } else {
+    sessionHash = (await sha256Hex(`${salt}:sess:${ipRaw}:${ua}`, 24)).toLowerCase();
+    fallbackSessionHash = sessionHash;
+  }
+
+  const cfCountry = stripCrLf(
+    (request.cf && request.cf.country) || request.headers.get("cf-ipcountry") || "",
+    8
+  ).toUpperCase();
+  const country = cfCountry && cfCountry !== "XX" ? cfCountry : "";
+
+  const nowDate = new Date();
+  const nowIso = nowDate.toISOString().replace(/\.\d{3}Z$/, "Z");
+  const oneHourAgoIso = new Date(nowDate.getTime() - 3600 * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+
+  const [rateRow, enrolledOwnerRow] = await Promise.all([
+    env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM waitlist_button_clicks WHERE ip_hash = ? AND created_at >= ?`
+    )
+      .bind(ipHash, oneHourAgoIso)
+      .first(),
+    env.DB.prepare(`SELECT 1 AS ok FROM music_map_owner_sessions WHERE session_hash IN (?, ?) LIMIT 1`)
+      .bind(sessionHash, fallbackSessionHash)
+      .first(),
+  ]);
+
+  if (Number((rateRow && rateRow.cnt) || 0) >= WAITLIST_CLICK_IP_HOURLY_CAP) {
+    return jsonResponse({ ok: false, error: "Rate limit exceeded" }, 429, corsHeaders);
+  }
+
+  const isOwnerRow = Boolean(body && body.is_owner) || Boolean(enrolledOwnerRow) ? 1 : 0;
+
+  await env.DB.prepare(
+    `INSERT INTO waitlist_button_clicks (
+       product, button_id, session_hash, ip_hash, country, is_owner, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(product, buttonId, sessionHash, ipHash, country, isOwnerRow, nowIso)
+    .run();
+
+  return jsonResponse(
+    {
+      ok: true,
+      product,
+      button_id: buttonId,
+      is_owner: Boolean(isOwnerRow),
+    },
+    200,
+    corsHeaders
+  );
+}
+
 async function handleGetSanghaWaitlist(request, url, env, corsHeaders) {
   const auth = await verifyOwnerWaitlistAuth(request, env);
   const requireAuth = url.searchParams.get("require_auth") === "1";
@@ -3162,7 +3322,7 @@ async function handleGetSanghaWaitlist(request, url, env, corsHeaders) {
   const windowOnly = url.searchParams.get("window_only") === "1";
   const generatedAt = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 
-  const [totalRow, winRow, platAllRes, platWinRes] = await Promise.all([
+  const [totalRow, winRow, platAllRes, platWinRes, clickStats] = await Promise.all([
     env.DB.prepare(`SELECT COUNT(*) AS cnt FROM sangha_waitlist WHERE is_owner = ?`)
       .bind(isOwnerVal)
       .first(),
@@ -3191,10 +3351,14 @@ async function handleGetSanghaWaitlist(request, url, env, corsHeaders) {
         )
           .bind(isOwnerVal, sinceIso)
           .all(),
+    queryWaitlistClickCounts(env.DB, "sangha", isOwnerVal, rangeKey, sinceIso),
   ]);
 
   const total = Number((totalRow && totalRow.cnt) || 0);
   const windowCount = rangeKey === "all" ? total : Number((winRow && winRow.cnt) || 0);
+  const { clicksTotal, clicksWindow } = clickStats;
+  const conversionRate = computeWaitlistConversionRate(total, clicksTotal);
+  const windowConversionRate = computeWaitlistConversionRate(windowCount, clicksWindow);
   const byPlatform = accumulatePlatformCounts((platAllRes && platAllRes.results) || []);
   const windowByPlatform =
     rangeKey === "all"
@@ -3212,6 +3376,10 @@ async function handleGetSanghaWaitlist(request, url, env, corsHeaders) {
         range: rangeKey,
         total,
         window_count: windowCount,
+        clicks_total: clicksTotal,
+        clicks_window: clicksWindow,
+        conversion_rate: conversionRate,
+        window_conversion_rate: windowConversionRate,
         by_platform: byPlatform,
         window_by_platform: windowByPlatform,
       },
@@ -3259,6 +3427,10 @@ async function handleGetSanghaWaitlist(request, url, env, corsHeaders) {
       range: rangeKey,
       total,
       window_count: windowCount,
+      clicks_total: clicksTotal,
+      clicks_window: clicksWindow,
+      conversion_rate: conversionRate,
+      window_conversion_rate: windowConversionRate,
       by_platform: byPlatform,
       window_by_platform: windowByPlatform,
       signups,
@@ -3607,7 +3779,7 @@ async function handleGetGrooveExplorerWaitlist(request, url, env, corsHeaders) {
   const windowOnly = url.searchParams.get("window_only") === "1";
   const generatedAt = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 
-  const [totalRow, winRow] = await Promise.all([
+  const [totalRow, winRow, clickStats] = await Promise.all([
     env.DB.prepare(`SELECT COUNT(*) AS cnt FROM groove_explorer_waitlist WHERE is_owner = ?`)
       .bind(isOwnerVal)
       .first(),
@@ -3618,10 +3790,14 @@ async function handleGetGrooveExplorerWaitlist(request, url, env, corsHeaders) {
         )
           .bind(isOwnerVal, sinceIso)
           .first(),
+    queryWaitlistClickCounts(env.DB, "groove_explorer", isOwnerVal, rangeKey, sinceIso),
   ]);
 
   const total = Number((totalRow && totalRow.cnt) || 0);
   const windowCount = rangeKey === "all" ? total : Number((winRow && winRow.cnt) || 0);
+  const { clicksTotal, clicksWindow } = clickStats;
+  const conversionRate = computeWaitlistConversionRate(total, clicksTotal);
+  const windowConversionRate = computeWaitlistConversionRate(windowCount, clicksWindow);
 
   // STRICT PII GATE: Unauthenticated callers NEVER receive raw email addresses
   if (!auth.valid) {
@@ -3634,6 +3810,10 @@ async function handleGetGrooveExplorerWaitlist(request, url, env, corsHeaders) {
         range: rangeKey,
         total,
         window_count: windowCount,
+        clicks_total: clicksTotal,
+        clicks_window: clicksWindow,
+        conversion_rate: conversionRate,
+        window_conversion_rate: windowConversionRate,
       },
       200,
       corsHeaders
@@ -3678,6 +3858,10 @@ async function handleGetGrooveExplorerWaitlist(request, url, env, corsHeaders) {
       range: rangeKey,
       total,
       window_count: windowCount,
+      clicks_total: clicksTotal,
+      clicks_window: clicksWindow,
+      conversion_rate: conversionRate,
+      window_conversion_rate: windowConversionRate,
       signups,
     },
     200,
@@ -4332,6 +4516,10 @@ export default {
       scheduleSanghaWaitlistFlush(env, ctx);
       scheduleGrooveExplorerWaitlistFlush(env, ctx);
       return handleGetGrooveExplorerWaitlist(request, url, env, corsHeaders);
+    }
+
+    if (url.pathname === "/api/waitlist-click" && request.method === "POST") {
+      return handlePostWaitlistClick(request, env, corsHeaders);
     }
 
     if (url.pathname === "/api/dwell" && request.method === "POST") {
