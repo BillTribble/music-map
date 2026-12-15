@@ -538,6 +538,14 @@
     document.querySelectorAll("[data-set-color]").forEach((b) => {
       b.classList.toggle("is-active", b.getAttribute("data-set-color") === window.ME_NODEMAP.getColorMode());
     });
+    const activeGridMode = window.ME_NODEMAP && typeof window.ME_NODEMAP.getGridMode === "function"
+      ? window.ME_NODEMAP.getGridMode()
+      : "clustered";
+    document.querySelectorAll("[data-set-grid]").forEach((b) => {
+      const active = b.getAttribute("data-set-grid") === activeGridMode;
+      b.classList.toggle("is-active", active);
+      b.setAttribute("aria-pressed", active ? "true" : "false");
+    });
     const activeThemeMode = (typeof window !== "undefined" && window.BTMM_THEME && typeof window.BTMM_THEME.getMode === "function")
       ? window.BTMM_THEME.getMode()
       : state.themeMode;
@@ -791,6 +799,11 @@
     settingsPop.addEventListener("click", (ev) => {
       const cBtn = ev.target.closest("[data-set-color]");
       if (cBtn) { window.ME_NODEMAP.setColorMode(cBtn.getAttribute("data-set-color")); syncSettingsUi(); }
+      const gBtn = ev.target.closest("[data-set-grid]");
+      if (gBtn && window.ME_NODEMAP && typeof window.ME_NODEMAP.setGridMode === "function") {
+        window.ME_NODEMAP.setGridMode(gBtn.getAttribute("data-set-grid"));
+        syncSettingsUi();
+      }
       const tBtn = ev.target.closest("[data-set-theme]");
       if (tBtn) {
         if (window.BTMM_THEME && typeof window.BTMM_THEME.setMode === "function") {

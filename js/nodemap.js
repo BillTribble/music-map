@@ -64,8 +64,22 @@
   let vibeLayout = null;
   let groupEls = [];
 
+  const GRID_SNAP_STORAGE_KEY = "btmm.gridSnap";
+  function normGridMode(m) {
+    return m === "off" || m === "clustered" || m === "compact" ? m : "clustered";
+  }
+  function loadStoredGridMode() {
+    try {
+      return normGridMode(localStorage.getItem(GRID_SNAP_STORAGE_KEY));
+    } catch (_) {
+      return "clustered";
+    }
+  }
+
   let layout = "vibe"; // "vibe" | "era"
   let colorMode = "cluster"; // "cluster" | "energy" | "era"
+  let gridMode = loadStoredGridMode(); // "off" | "clustered" | "compact" (default "clustered")
+  let lastGridMeta = null;
   let filterSet = null;
   let starFilter = false;
   let showSketches = false;
@@ -417,6 +431,15 @@
 
   // Fan out co-located or near-touching screen dots into a small ring (Groove Explorer style)
   function computeScreenPositions() {
+    if (layout === "vibe" && gridMode !== "off") {
+      // ShuffleSnap places every active track on a distinct grid cell (zero collisions).
+      for (let i = 0; i < nodes.length; i++) {
+        nodes[i].px = nodes[i].x * zoom.k + zoom.x;
+        nodes[i].py = nodes[i].y * zoom.k + zoom.y;
+        nodes[i].fanAngle = null;
+      }
+      return;
+    }
     const T = 7.5;
     const raw = nodes.map((n) => [n.x * zoom.k + zoom.x, n.y * zoom.k + zoom.y]);
     const taken = new Set();
@@ -578,6 +601,7 @@
   function computeTargetPositions() {
     if (layout === "era" && window.BTMM_TIMELINE_ERA) {
       vibeLayout = null;
+      lastGridMeta = null;
       const visTracks = tracks.filter((t) => !isSketchHidden(t));
       eraLayout = window.BTMM_TIMELINE_ERA.computeLayout(visTracks, eras, erasById, vw, vh);
       nodes.forEach((n) => {
@@ -593,6 +617,31 @@
         n.tx = tx;
         n.ty = ty;
       });
+      if (gridMode !== "off" && window.SHUFFLESNAP) {
+        const activeNodes = nodes.filter((n) => !isSketchHidden(n.t));
+        const items = activeNodes.map((n) => ({ id: n.id, x: n.tx, y: n.ty }));
+        const snapped = window.SHUFFLESNAP.layout(items, { mode: gridMode });
+        lastGridMeta = {
+          mode: gridMode,
+          cols: snapped.cols,
+          rows: snapped.rows,
+          step: snapped.step,
+          rounds: snapped.rounds,
+          cost: snapped.cost,
+          cached: snapped.cached,
+          count: activeNodes.length,
+        };
+        for (let i = 0; i < activeNodes.length; i++) {
+          const n = activeNodes[i];
+          const sc = snapped.coords.get(n.id);
+          if (sc) {
+            n.tx = sc[0];
+            n.ty = sc[1];
+          }
+        }
+      } else {
+        lastGridMeta = null;
+      }
     }
   }
 
@@ -834,6 +883,7 @@
         zoom,
         vw,
         vh,
+        gridMode,
         activeClusterId,
         isMatch,
         isHidden: isSketchHidden,
@@ -2597,10 +2647,32 @@
       computeTargetPositions();
       nodes.forEach((n) => { n.x = n.tx; n.y = n.ty; });
       clampZoom();
+    } else if (gridMode !== "off") {
+      computeTargetPositions();
+      buildEdges();
+      tweenToTargets(true, 320);
+      drawFloatingLabels();
+      return showSketches;
     }
     buildEdges();
     paint();
     return showSketches;
+  }
+
+  function setGridMode(mode, opts = {}) {
+    const next = normGridMode(mode);
+    try { localStorage.setItem(GRID_SNAP_STORAGE_KEY, next); } catch (_) {}
+    if (next === gridMode) return gridMode;
+    stopMomentum();
+    gridMode = next;
+    if (layout === "vibe" && nodes.length) {
+      computeTargetPositions();
+      buildEdges();
+      const shouldAnimate = opts && typeof opts.animate === "boolean" ? opts.animate : true;
+      tweenToTargets(shouldAnimate, MORPH_MS);
+      drawFloatingLabels();
+    }
+    return gridMode;
   }
 
   function setShowVibeGenAi(val, opts = {}) {
@@ -3328,6 +3400,9 @@
     setPulsePanelOpen,
     setColorMode(mode) { colorMode = mode; paint(); },
     getColorMode: () => colorMode,
+    setGridMode,
+    getGridMode: () => gridMode,
+    getGridMeta: () => (lastGridMeta ? { ...lastGridMeta } : null),
     refreshTheme() { samplePalette(); syncPulseTuningUi(); paint(); },
     relayout,
   };

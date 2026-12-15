@@ -372,7 +372,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   position: fixed;
   top: 62px;
   right: 16px;
-  width: min(312px, calc(100vw - 32px));
+  width: min(336px, calc(100vw - 32px));
   z-index: var(--z-popover);
   background: var(--md-sys-color-surface-container-high);
   border-radius: 18px;
@@ -383,6 +383,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   gap: 14px;
 }
 .settings-pop[hidden] { display: none; }
+.settings-pop .m3-pill-tab { padding: 0 11px; font-size: 12.5px; }
 .set-row {
   display: flex;
   align-items: center;

@@ -236,7 +236,8 @@
         firstAiKey = `${Math.round(wx)},${Math.round(wy)}`;
       }
     }
-    const sig = `${vw}x${vh}|g:${styleGroups.length}|v:${visNodeCount}|h:${firstHumanKey}|a:${firstAiKey}`;
+    const gm = opts && opts.gridMode ? opts.gridMode : "off";
+    const sig = `${vw}x${vh}|g:${styleGroups.length}|v:${visNodeCount}|h:${firstHumanKey}|a:${firstAiKey}|gm:${gm}`;
     if (worldClusterPlan && worldClusterPlan.sig === sig) {
       return worldClusterPlan;
     }
