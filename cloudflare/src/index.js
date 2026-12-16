@@ -7,6 +7,8 @@
  * - Serves cached weighted Popularity Score (/api/popular) and aggregate Hot List (/api/hotlist)
  */
 
+import { handleSanghaBugRequest } from "./sanghaBug.js";
+
 const VALID_EVENT_TYPES = new Set(["star", "unstar", "download", "request", "play", "play_end"]);
 const VALID_PLAY_SOURCES = new Set(["manual", "autoplay"]);
 const VALID_RANGES = new Set(["today", "7d", "30d", "90d", "all"]);
@@ -2677,6 +2679,57 @@ async function verifyOwnerWaitlistAuth(request, env) {
   return { provided: true, valid: ok };
 }
 
+const SANGHA_LATEST_RELEASE_URL = "https://github.com/BillTribble/Sangha-Looper/releases/latest";
+
+async function sendSanghaDownloadLinkEmail(emailRaw, env) {
+  const apiKey = String((env && env.RESEND_API_KEY) || "").trim();
+  if (!apiKey || !emailRaw) return false;
+
+  const fromAddr = stripCrLf(
+    (env && (env.SANGHA_FROM_EMAIL || env.NOTIFY_FROM_EMAIL)) || "Sangha Looper <onboarding@resend.dev>",
+    160
+  );
+  const replyTo = stripCrLf((env && env.NOTIFY_TO_EMAIL) || "", 160);
+  const subject = "Your copy of Sangha Looper";
+  const text = [
+    "Hey — thanks for checking out Sangha Looper!",
+    "",
+    `Download the latest signed macOS (Apple Silicon) build here:`,
+    SANGHA_LATEST_RELEASE_URL,
+    "",
+    "The installer sets up both the Standalone app (/Applications) and the VST3 plugin (/Library/Audio/Plug-Ins/VST3).",
+    "I'll keep you posted when major updates drop — reply anytime with feedback or bugs.",
+    "",
+    "— Bill",
+  ].join("\n");
+
+  const html = `<div style="font-family:Inter,system-ui,sans-serif;line-height:1.6;color:#1d1d1f;max-width:540px">
+    <h2 style="margin:0 0 12px">Here's your copy of Sangha Looper</h2>
+    <p>Thanks for trying out Sangha! Download the latest signed macOS (Apple Silicon) installer below — it installs both the Standalone app and the VST3 plugin:</p>
+    <p style="margin:20px 0">
+      <a href="${SANGHA_LATEST_RELEASE_URL}" style="display:inline-block;padding:12px 20px;background:#0a0a0f;color:#57DEE3;text-decoration:none;border-radius:8px;font-weight:600">Download Latest Sangha Build &rarr;</a>
+    </p>
+    <p style="font-size:13px;color:#555">I'll keep you posted on future updates. Just hit reply if you run into anything or have feedback.</p>
+    <p style="font-size:13px;color:#555">— Bill</p>
+  </div>`;
+
+  try {
+    const payload = { from: fromAddr, to: [emailRaw], subject, text, html };
+    if (replyTo) payload.reply_to = replyTo;
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+    return res.ok;
+  } catch (_) {
+    return false;
+  }
+}
+
 function buildSanghaWaitlistEmail(rec) {
   const ownerPrefix = rec.is_owner ? "[Owner test] " : "";
   const subject = `${ownerPrefix}✉ Sangha early access: ${rec.email_raw}`;
@@ -3083,7 +3136,14 @@ async function handlePostSanghaInterest(request, env, ctx, corsHeaders) {
     scheduleSanghaWaitlistFlush(env, ctx);
 
     return jsonResponse(
-      { ok: true, status: "created", signup_token: signupToken, platform: null },
+      {
+        ok: true,
+        status: "created",
+        signup_token: signupToken,
+        platform: null,
+        download_url: SANGHA_LATEST_RELEASE_URL,
+        welcome_email_sent: false,
+      },
       200,
       corsHeaders
     );
@@ -3146,8 +3206,17 @@ async function handlePostSanghaInterest(request, env, ctx, corsHeaders) {
   }
   scheduleSanghaWaitlistFlush(env, ctx);
 
+  const welcomeEmailSent = await sendSanghaDownloadLinkEmail(emailRaw, env);
+
   return jsonResponse(
-    { ok: true, status: "created", signup_token: signupToken, platform: initialPlatform },
+    {
+      ok: true,
+      status: "created",
+      signup_token: signupToken,
+      platform: initialPlatform,
+      download_url: SANGHA_LATEST_RELEASE_URL,
+      welcome_email_sent: welcomeEmailSent,
+    },
     200,
     corsHeaders
   );
@@ -4430,6 +4499,10 @@ export default {
 
     if (url.pathname === "/api/pulse-preset") {
       return handlePulsePreset(request, origin, env);
+    }
+
+    if (url.pathname === "/api/sangha-bug") {
+      return handleSanghaBugRequest(request, env);
     }
 
     const corsHeaders = buildCorsHeaders(origin, env);
