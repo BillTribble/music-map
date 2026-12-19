@@ -8,6 +8,7 @@
  */
 
 import { handleSanghaBugRequest } from "./sanghaBug.js";
+import { handleAudioRangeStream, handleAwakeAudioRangeStream } from "./audioReleaseProxy.js";
 
 const VALID_EVENT_TYPES = new Set(["star", "unstar", "download", "request", "play", "play_end"]);
 const VALID_PLAY_SOURCES = new Set(["manual", "autoplay"]);
@@ -111,7 +112,7 @@ function buildCorsHeaders(origin, env) {
   if (origin && isOriginAllowed(origin, env)) {
     headers["Access-Control-Allow-Origin"] = origin;
   } else {
-    headers["Access-Control-Allow-Origin"] = "https://billtribble.github.io";
+    headers["Access-Control-Allow-Origin"] = "https://lab.btribble.com";
   }
   return headers;
 }
@@ -487,14 +488,14 @@ function formatHumanLabel(normFormat) {
 }
 
 function buildDeepLink(baseUrl, trackId) {
-  const base = String(baseUrl || "https://billtribble.github.io/music-map/").replace(/\?.*$/, "");
+  const base = String(baseUrl || "https://musicmap.btribble.com/").replace(/\?.*$/, "");
   const sep = base.endsWith("/") ? "" : "/";
   return `${base}${sep}?track=${encodeURIComponent(trackId)}`;
 }
 
 function buildNotificationEmail(ev, totals, env) {
   const deepLink = buildDeepLink(env.MUSIC_MAP_BASE_URL, ev.track_id);
-  const statsUrl = "https://billtribble.github.io/stats/";
+  const statsUrl = "https://lab.btribble.com/stats/";
   const fmtLabel = formatHumanLabel(ev.format);
   const eraDisplay = ev.era || "Catalog";
   const countryDisplay = ev.country || "Unknown";
@@ -873,7 +874,7 @@ async function deliverEmailPayload(mail, env) {
                 subject: mail.subject,
                 headline: mail.headline || mail.subject,
                 deep_link: mail.deepLink,
-                stats_url: mail.statsUrl || "https://billtribble.github.io/stats/",
+                stats_url: mail.statsUrl || "https://lab.btribble.com/stats/",
                 reply_to: mail.replyTo || "",
                 reply_mailto: mail.replyMailtoHref || "",
                 ...(mail.meta || {}),
@@ -2315,100 +2316,6 @@ async function handlePurgeOwnSession(request, env, corsHeaders) {
   );
 }
 
-const AUDIO_ROUTE_RE = /^\/api\/audio\/([a-zA-Z0-9._-]{1,80})\/([a-zA-Z0-9._%+-]{1,220}\.(?:mp3|m4a|ogg|wav|flac))$/i;
-
-function isAudioOriginAllowed(origin, env) {
-  if (!origin) return true;
-  if (isOriginAllowed(origin, env)) return true;
-  return /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin);
-}
-
-function audioMimeFromAsset(assetName) {
-  const low = String(assetName || "").toLowerCase();
-  if (low.endsWith(".mp3")) return "audio/mpeg";
-  if (low.endsWith(".m4a")) return "audio/mp4";
-  if (low.endsWith(".ogg")) return "audio/ogg";
-  if (low.endsWith(".wav")) return "audio/wav";
-  if (low.endsWith(".flac")) return "audio/flac";
-  return "application/octet-stream";
-}
-
-function buildAudioCorsHeaders(origin) {
-  return {
-    "Access-Control-Allow-Origin": origin || "*",
-    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-    "Access-Control-Allow-Headers": "Range, If-Range, Content-Type",
-    "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag",
-    "Access-Control-Max-Age": "86400",
-    Vary: "Origin",
-  };
-}
-
-async function handleAudioRangeStream(request, url, origin, env) {
-  if (!isAudioOriginAllowed(origin, env)) {
-    return new Response(null, { status: 403 });
-  }
-  const cors = buildAudioCorsHeaders(origin);
-  if (request.method === "OPTIONS") {
-    return new Response(null, { status: 204, headers: cors });
-  }
-  if (request.method !== "GET" && request.method !== "HEAD") {
-    return new Response("Method Not Allowed", { status: 405, headers: cors });
-  }
-  const m = AUDIO_ROUTE_RE.exec(url.pathname);
-  if (!m) {
-    return new Response("Not Found", { status: 404, headers: cors });
-  }
-  const tag = m[1];
-  const rawAsset = m[2];
-  let decodedAsset = rawAsset;
-  try {
-    decodedAsset = decodeURIComponent(rawAsset);
-  } catch (_) {
-    return new Response("Bad Request", { status: 400, headers: cors });
-  }
-  if (
-    tag.includes("..") ||
-    decodedAsset.includes("..") ||
-    decodedAsset.includes("/") ||
-    decodedAsset.includes("\\")
-  ) {
-    return new Response("Bad Request", { status: 400, headers: cors });
-  }
-
-  const ghUrl = `https://github.com/BillTribble/music-map/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(decodedAsset)}`;
-  const upHeaders = { "User-Agent": "music-map-audio-stream/1.0" };
-  const rangeHdr = request.headers.get("range");
-  const ifRangeHdr = request.headers.get("if-range");
-  if (rangeHdr) upHeaders.Range = rangeHdr;
-  if (ifRangeHdr) upHeaders["If-Range"] = ifRangeHdr;
-
-  const upstream = await fetch(ghUrl, {
-    method: request.method,
-    headers: upHeaders,
-    redirect: "follow",
-    cf: { cacheTtl: 86400, cacheEverything: true },
-  });
-
-  if (!upstream.ok && upstream.status !== 206 && upstream.status !== 304 && upstream.status !== 416) {
-    return new Response("Upstream Audio Unavailable", { status: upstream.status || 502, headers: cors });
-  }
-
-  const outHeaders = new Headers(cors);
-  outHeaders.set("Content-Type", audioMimeFromAsset(decodedAsset));
-  outHeaders.set("Accept-Ranges", upstream.headers.get("accept-ranges") || "bytes");
-  outHeaders.set("Cache-Control", "public, max-age=31536000, immutable");
-  for (const h of ["content-length", "content-range", "etag", "last-modified"]) {
-    const v = upstream.headers.get(h);
-    if (v) outHeaders.set(h, v);
-  }
-
-  return new Response(request.method === "HEAD" ? null : upstream.body, {
-    status: upstream.status,
-    headers: outHeaders,
-  });
-}
-
 const pulsePresetRateMap = new Map();
 
 function isPulsePresetOriginAllowed(origin, env) {
@@ -2428,7 +2335,7 @@ function buildPulsePresetCorsHeaders(origin, env) {
   if (origin && isPulsePresetOriginAllowed(origin, env)) {
     headers["Access-Control-Allow-Origin"] = origin;
   } else {
-    headers["Access-Control-Allow-Origin"] = "https://billtribble.github.io";
+    headers["Access-Control-Allow-Origin"] = "https://lab.btribble.com";
   }
   return headers;
 }
@@ -3518,8 +3425,8 @@ function buildGrooveExplorerWaitlistEmail(rec) {
   const ownerPrefix = rec.is_owner ? "[Owner test] " : "";
   const subject = `${ownerPrefix}✉ Groove Explorer Max for Live: ${rec.email_raw}`;
   const headline = `${ownerPrefix}New Groove Explorer Max for Live waitlist signup`;
-  const deepLink = "https://billtribble.github.io/groove-explorer/";
-  const statsUrl = "https://billtribble.github.io/stats/";
+  const deepLink = "https://lab.btribble.com/groove-explorer/";
+  const statsUrl = "https://lab.btribble.com/stats/";
   const replyMailtoHref = `mailto:${encodeURIComponent(rec.email_raw)}?subject=${encodeURIComponent(
     "Groove Explorer — Max for Live Plugin"
   )}`;
@@ -3943,14 +3850,50 @@ const CANONICAL_GHIO_PROJECTS = {
   "/groove-explorer": { path: "/groove-explorer", title: "Groove Explorer" },
   "/sangha-looper": { path: "/Sangha-Looper", title: "Sangha-Looper" },
   "/crystal-transformer": { path: "/crystal-transformer", title: "Crystal Transformer" },
+  "/crystals": { path: "/crystals", title: "Crystals" },
   "/lifesim": { path: "/LifeSim", title: "LifeSim" },
   "/hybridizer": { path: "/hybridizer", title: "Hybridizer" },
   "/enso-soundscapes": { path: "/Enso-Soundscapes", title: "Enso-Soundscapes" },
   "/prismata-ui": { path: "/Prismata-UI", title: "Prismata-UI" },
   "/film-lab": { path: "/film-lab", title: "Film Lab" },
+  "/psychedelic-explorer": { path: "/psychedelic-explorer", title: "Psychedelic Explorer" },
+  "/ai-impact": { path: "/ai-impact", title: "AI Impact" },
+  "/mac-signing-guide": { path: "/mac-signing-guide", title: "Mac Signing Guide" },
+  "/music-style-studio": { path: "/music-style-studio", title: "Music Style Studio" },
   "/sprig": { path: "/sprig", title: "Sprig" },
   "/design": { path: "/design", title: "Design" },
 };
+
+const BTRIBBLE_SUBDOMAIN_TO_PROJECT = {
+  "musicmap.btribble.com": "/music-map",
+  "sangha.btribble.com": "/sangha-looper",
+  "crystal-transformer.btribble.com": "/crystal-transformer",
+  "crystals.btribble.com": "/crystals",
+  "lifesim.btribble.com": "/lifesim",
+  "enso.btribble.com": "/enso-soundscapes",
+  "prismata.btribble.com": "/prismata-ui",
+  "filmlab.btribble.com": "/film-lab",
+  "psychedelic.btribble.com": "/psychedelic-explorer",
+  "ai-impact.btribble.com": "/ai-impact",
+  "macsigning.btribble.com": "/mac-signing-guide",
+  "stylestudio.btribble.com": "/music-style-studio",
+};
+
+function resolveDwellHost(rawSite, origin, referer) {
+  const candidates = [rawSite];
+  for (const hdr of [origin, referer]) {
+    if (hdr) {
+      try {
+        candidates.push(new URL(hdr).hostname);
+      } catch (_) {}
+    }
+  }
+  for (const raw of candidates) {
+    const s = String(raw || "").trim().toLowerCase().replace(/^www\./, "");
+    if (s) return s;
+  }
+  return "";
+}
 
 function normalizeDwellSite(rawSite, origin, referer, env) {
   const candidates = [rawSite];
@@ -3964,8 +3907,18 @@ function normalizeDwellSite(rawSite, origin, referer, env) {
   for (const raw of candidates) {
     const s = String(raw || "").trim().toLowerCase().replace(/^www\./, "");
     if (!s) continue;
-    if (s === "billtribble" || s === "billtribble.github.io") return "billtribble.github.io";
-    if (s === "billtribble-com" || s === "billtribble.com") return "billtribble.com";
+    if (s === "billtribble" || s === "billtribble.github.io" || s === "lab.btribble.com") {
+      return "billtribble.github.io";
+    }
+    if (Object.prototype.hasOwnProperty.call(BTRIBBLE_SUBDOMAIN_TO_PROJECT, s)) {
+      return "billtribble.github.io";
+    }
+    if (s.endsWith(".btribble.com")) {
+      return "billtribble.github.io";
+    }
+    if (s === "billtribble-com" || s === "billtribble.com" || s === "btribble.com") {
+      return "billtribble.com";
+    }
     if (s === "awake-in" || s === "awake-in.com") return "awake-in.com";
     if (
       (env.ALLOW_LOCALHOST_ORIGIN === "1" || env.DEV_OUTBOX_ENABLED === "1") &&
@@ -4084,12 +4037,24 @@ async function handlePostDwell(request, env, corsHeaders) {
 
   const origin = request.headers.get("origin") || "";
   const referer = request.headers.get("referer") || "";
+  const dwellHost = resolveDwellHost(body && body.site, origin, referer);
   const site = normalizeDwellSite(body && body.site, origin, referer, env);
   if (!site) {
     return jsonResponse({ ok: false, error: "Invalid site" }, 400, corsHeaders);
   }
 
-  const pageNorm = normalizeDwellPage(site, body && (body.path || body.page_path), body && body.title);
+  let effectivePath = body && (body.path || body.page_path);
+  const subdomainPrefix = BTRIBBLE_SUBDOMAIN_TO_PROJECT[dwellHost];
+  if (subdomainPrefix) {
+    const cleanIncoming = String(effectivePath || "/").split("?")[0].split("#")[0].trim();
+    if (!cleanIncoming || cleanIncoming === "/" || cleanIncoming.toLowerCase() === "/index.html") {
+      effectivePath = subdomainPrefix;
+    } else if (!cleanIncoming.toLowerCase().startsWith(subdomainPrefix)) {
+      effectivePath = `${subdomainPrefix}${cleanIncoming.startsWith("/") ? "" : "/"}${cleanIncoming}`;
+    }
+  }
+
+  const pageNorm = normalizeDwellPage(site, effectivePath, body && body.title);
   if (pageNorm.excluded) {
     return jsonResponse({ ok: true, ignored: "excluded_path" }, 200, corsHeaders);
   }
@@ -4494,7 +4459,11 @@ export default {
     const origin = request.headers.get("origin") || "";
 
     if (url.pathname.startsWith("/api/audio/")) {
-      return handleAudioRangeStream(request, url, origin, env);
+      return handleAudioRangeStream(request, url, origin, env, isOriginAllowed);
+    }
+
+    if (url.pathname.startsWith("/api/awake-audio/")) {
+      return handleAwakeAudioRangeStream(request, url, origin, env, isOriginAllowed);
     }
 
     if (url.pathname === "/api/pulse-preset") {
