@@ -4,8 +4,8 @@ compatibility_date = "2025-01-01"
 compatibility_flags = ["nodejs_compat"]
 
 [vars]
-MUSIC_MAP_BASE_URL = "https://billtribble.github.io/music-map/"
-ALLOWED_ORIGINS = "https://billtribble.github.io,https://billtribble.com,https://www.billtribble.com,https://awake-in.com,https://www.awake-in.com"
+MUSIC_MAP_BASE_URL = "https://musicmap.btribble.com/"
+ALLOWED_ORIGINS = "https://billtribble.github.io,https://billtribble.com,https://www.billtribble.com,https://awake-in.com,https://www.awake-in.com,https://musicmap.btribble.com,https://lab.btribble.com,https://sangha.btribble.com,https://lifesim.btribble.com,https://prismata.btribble.com,https://filmlab.btribble.com,https://enso.btribble.com,https://psychedelic.btribble.com,https://crystal-transformer.btribble.com,https://crystals.btribble.com,https://ai-impact.btribble.com,https://macsigning.btribble.com,https://stylestudio.btribble.com"
 GITHUB_DISPATCH_REPO = "BillTribble/music-map-notifications"
 
 [triggers]
@@ -20,6 +20,7 @@ database_id = "67a04f02-fb3a-46d8-8382-369d223f0797"
 migrations_dir = "migrations"
 
 # Secrets configured via `wrangler secret put` (never committed in plaintext):
+#   - SANGHA_BUG_GITHUB_TOKEN (fine-grained GitHub PAT scoped to BillTribble/Samsara-Looper: Issues Write + Contents Write for bug-attachments)
 #   - GITHUB_DISPATCH_TOKEN  (GitHub token dispatching alerts to private BillTribble/music-map-notifications where github-actions[bot] opens @BillTribble Issues)
 #   - STATS_OWNER_AUTH_TOKEN (256-bit domain-separated bearer token derived from unlocked /stats/ VAULT session gating GET /api/sangha-waitlist PII)
 #   - NOTIFY_TO_EMAIL        (recipient address when direct SMTP/Resend transport is enabled)

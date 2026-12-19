@@ -2679,7 +2679,7 @@ async function verifyOwnerWaitlistAuth(request, env) {
   return { provided: true, valid: ok };
 }
 
-const SANGHA_LATEST_RELEASE_URL = "https://github.com/BillTribble/Sangha-Looper/releases/latest";
+const SANGHA_LATEST_RELEASE_URL = "https://releases.btribble.com/latest";
 
 async function sendSanghaDownloadLinkEmail(emailRaw, env) {
   const apiKey = String((env && env.RESEND_API_KEY) || "").trim();
@@ -2734,8 +2734,8 @@ function buildSanghaWaitlistEmail(rec) {
   const ownerPrefix = rec.is_owner ? "[Owner test] " : "";
   const subject = `${ownerPrefix}✉ Sangha early access: ${rec.email_raw}`;
   const headline = `${ownerPrefix}New Sangha Looper early-access signup`;
-  const deepLink = "https://billtribble.github.io/Sangha-Looper/#early-access";
-  const statsUrl = "https://billtribble.github.io/stats/";
+  const deepLink = "https://sangha.btribble.com/#early-access";
+  const statsUrl = "https://lab.btribble.com/stats/";
   const platformLabel = rec.platform
     ? VALID_SANGHA_PLATFORMS.get(rec.platform) || rec.platform
     : "Not selected";
