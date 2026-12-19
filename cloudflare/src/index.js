@@ -2631,13 +2631,14 @@ async function sendSanghaDownloadLinkEmail(emailRaw, platform, env) {
   let html;
 
   if (isNonMac) {
+    const platArticle = /^[aeiou]/i.test(platformLabel) ? "an" : "a";
     subject = `Sangha Looper for ${platformLabel} — you're on the list`;
     text = [
       "Hi there,",
       "",
       "Thanks for your interest in Sangha Looper!",
       "",
-      `I've noted that you want to loop on ${platformLabel} — right now Sangha is macOS-only, and seeing which platforms people ask for helps me decide what to build next. I'll email you as soon as a ${platformLabel} version is ready.`,
+      `I've noted that you want to loop on ${platformLabel} — right now Sangha is macOS-only, and seeing which platforms people ask for helps me decide what to build next. I'll email you as soon as ${platArticle} ${platformLabel} version is ready.`,
       "",
       `(If you ever want to try it on a Mac in the meantime, the macOS releases live at ${SANGHA_RELEASES_PAGE_URL}.)`,
       "",
@@ -2657,7 +2658,7 @@ async function sendSanghaDownloadLinkEmail(emailRaw, platform, env) {
     html = `<div style="font-family:Inter,system-ui,-apple-system,sans-serif;line-height:1.6;color:#1d1d1f;max-width:560px">
   <p>Hi there,</p>
   <p>Thanks for your interest in Sangha Looper!</p>
-  <p>I've noted that you want to loop on ${escHtml(platformLabel)} — right now Sangha is macOS-only, and seeing which platforms people ask for helps me decide what to build next. I'll email you as soon as a ${escHtml(platformLabel)} version is ready.</p>
+  <p>I've noted that you want to loop on ${escHtml(platformLabel)} — right now Sangha is macOS-only, and seeing which platforms people ask for helps me decide what to build next. I'll email you as soon as ${platArticle} ${escHtml(platformLabel)} version is ready.</p>
   <p>(If you ever want to try it on a Mac in the meantime, the macOS releases live at <a href="${SANGHA_RELEASES_PAGE_URL}" style="color:#008489">${SANGHA_RELEASES_PAGE_URL}</a>.)</p>
   <p>I'd love to hear where you are in the world and a bit about your music making — plus any links you can share if you feel inclined!</p>
   <p>Please do get in touch.</p>
