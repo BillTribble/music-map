@@ -356,6 +356,21 @@ async function ensureSchema(db) {
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_wl_clicks_prod_owner_created ON waitlist_button_clicks(product, is_owner, created_at DESC)`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_wl_clicks_session ON waitlist_button_clicks(session_hash)`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_wl_clicks_ip_created ON waitlist_button_clicks(ip_hash, created_at DESC)`),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS sangha_platform_clicks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        platform TEXT NOT NULL CHECK (platform IN ('macos', 'windows', 'ios', 'android')),
+        session_hash TEXT NOT NULL DEFAULT '',
+        ip_hash TEXT NOT NULL DEFAULT '',
+        country TEXT NOT NULL DEFAULT '',
+        is_owner INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+      )
+    `),
+    db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_sangha_plat_clicks_session_plat ON sangha_platform_clicks(session_hash, platform)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_sangha_plat_clicks_owner_created ON sangha_platform_clicks(is_owner, created_at DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_sangha_plat_clicks_ip_created ON sangha_platform_clicks(ip_hash, created_at DESC)`),
   ]);
 
   // Self-heal any legacy v1/v3 tables missing 'play' CHECK, play rollups, or 'is_owner' partitioning
@@ -2208,13 +2223,18 @@ async function handleEnrollOwnerSession(request, env, corsHeaders) {
       env.DB.prepare(
         `UPDATE waitlist_button_clicks SET is_owner = 1 WHERE session_hash IN (?, ?) AND is_owner = 0`
       ).bind(primaryHash, fallbackHash),
+      env.DB.prepare(
+        `UPDATE sangha_platform_clicks SET is_owner = 1 WHERE session_hash IN (?, ?) AND is_owner = 0`
+      ).bind(primaryHash, fallbackHash),
     ]);
     migratedEvents = Number((batchRes[2] && batchRes[2].meta && batchRes[2].meta.changes) || 0);
     migratedWaitlist =
       Number((batchRes[5] && batchRes[5].meta && batchRes[5].meta.changes) || 0) +
       Number((batchRes[7] && batchRes[7].meta && batchRes[7].meta.changes) || 0);
     migratedDwell = Number((batchRes[6] && batchRes[6].meta && batchRes[6].meta.changes) || 0);
-    migratedClicks = Number((batchRes[8] && batchRes[8].meta && batchRes[8].meta.changes) || 0);
+    migratedClicks =
+      Number((batchRes[8] && batchRes[8].meta && batchRes[8].meta.changes) || 0) +
+      Number((batchRes[9] && batchRes[9].meta && batchRes[9].meta.changes) || 0);
     await recomputeVisitorTrackTotals(env.DB, affectedTrackIds);
   } else {
     await env.DB.prepare(`DELETE FROM music_map_owner_sessions WHERE session_hash IN (?, ?)`).bind(
@@ -2275,6 +2295,10 @@ async function handlePurgeOwnSession(request, env, corsHeaders) {
       fallbackHash
     ),
     env.DB.prepare(`DELETE FROM waitlist_button_clicks WHERE session_hash IN (?, ?)`).bind(
+      primaryHash,
+      fallbackHash
+    ),
+    env.DB.prepare(`DELETE FROM sangha_platform_clicks WHERE session_hash IN (?, ?)`).bind(
       primaryHash,
       fallbackHash
     ),
@@ -2587,8 +2611,9 @@ async function verifyOwnerWaitlistAuth(request, env) {
 }
 
 const SANGHA_LATEST_RELEASE_URL = "https://releases.btribble.com/latest";
+const SANGHA_RELEASES_PAGE_URL = "https://releases.btribble.com/";
 
-async function sendSanghaDownloadLinkEmail(emailRaw, env) {
+async function sendSanghaDownloadLinkEmail(emailRaw, platform, env) {
   const apiKey = String((env && env.RESEND_API_KEY) || "").trim();
   if (!apiKey || !emailRaw) return false;
 
@@ -2597,28 +2622,87 @@ async function sendSanghaDownloadLinkEmail(emailRaw, env) {
     160
   );
   const replyTo = stripCrLf((env && env.NOTIFY_TO_EMAIL) || "", 160);
-  const subject = "Your copy of Sangha Looper";
-  const text = [
-    "Hey — thanks for checking out Sangha Looper!",
-    "",
-    `Download the latest signed macOS (Apple Silicon) build here:`,
-    SANGHA_LATEST_RELEASE_URL,
-    "",
-    "The installer sets up both the Standalone app (/Applications) and the VST3 plugin (/Library/Audio/Plug-Ins/VST3).",
-    "I'll keep you posted when major updates drop — reply anytime with feedback or bugs.",
-    "",
-    "— Bill",
-  ].join("\n");
+  const normPlatform = String(platform || "").trim().toLowerCase();
+  const isNonMac = normPlatform && normPlatform !== "macos" && VALID_SANGHA_PLATFORMS.has(normPlatform);
+  const platformLabel = isNonMac ? VALID_SANGHA_PLATFORMS.get(normPlatform) : "macOS";
 
-  const html = `<div style="font-family:Inter,system-ui,sans-serif;line-height:1.6;color:#1d1d1f;max-width:540px">
-    <h2 style="margin:0 0 12px">Here's your copy of Sangha Looper</h2>
-    <p>Thanks for trying out Sangha! Download the latest signed macOS (Apple Silicon) installer below — it installs both the Standalone app and the VST3 plugin:</p>
-    <p style="margin:20px 0">
-      <a href="${SANGHA_LATEST_RELEASE_URL}" style="display:inline-block;padding:12px 20px;background:#0a0a0f;color:#57DEE3;text-decoration:none;border-radius:8px;font-weight:600">Download Latest Sangha Build &rarr;</a>
-    </p>
-    <p style="font-size:13px;color:#555">I'll keep you posted on future updates. Just hit reply if you run into anything or have feedback.</p>
-    <p style="font-size:13px;color:#555">— Bill</p>
-  </div>`;
+  let subject;
+  let text;
+  let html;
+
+  if (isNonMac) {
+    subject = `Sangha Looper for ${platformLabel} — you're on the list`;
+    text = [
+      "Hi there,",
+      "",
+      "Thanks for your interest in Sangha Looper!",
+      "",
+      `I've noted that you want to loop on ${platformLabel} — right now Sangha is macOS-only, and seeing which platforms people ask for helps me decide what to build next. I'll email you as soon as a ${platformLabel} version is ready.`,
+      "",
+      `(If you ever want to try it on a Mac in the meantime, the macOS releases live at ${SANGHA_RELEASES_PAGE_URL}.)`,
+      "",
+      "I'd love to hear where you are in the world and a bit about your music making — plus any links you can share if you feel inclined!",
+      "",
+      "Please do get in touch.",
+      "",
+      "Warmly,",
+      "",
+      "Bill.",
+      "",
+      "-------",
+      "",
+      "My own music and other projects - billtribble.com",
+    ].join("\n");
+
+    html = `<div style="font-family:Inter,system-ui,-apple-system,sans-serif;line-height:1.6;color:#1d1d1f;max-width:560px">
+  <p>Hi there,</p>
+  <p>Thanks for your interest in Sangha Looper!</p>
+  <p>I've noted that you want to loop on ${escHtml(platformLabel)} — right now Sangha is macOS-only, and seeing which platforms people ask for helps me decide what to build next. I'll email you as soon as a ${escHtml(platformLabel)} version is ready.</p>
+  <p>(If you ever want to try it on a Mac in the meantime, the macOS releases live at <a href="${SANGHA_RELEASES_PAGE_URL}" style="color:#008489">${SANGHA_RELEASES_PAGE_URL}</a>.)</p>
+  <p>I'd love to hear where you are in the world and a bit about your music making — plus any links you can share if you feel inclined!</p>
+  <p>Please do get in touch.</p>
+  <p>Warmly,</p>
+  <p>Bill.</p>
+  <p style="color:#888;margin:18px 0 8px">-------</p>
+  <p style="font-size:13px;color:#555">My own music and other projects - <a href="https://billtribble.com" style="color:#008489">billtribble.com</a></p>
+</div>`;
+  } else {
+    subject = "Your copy of Sangha Looper";
+    text = [
+      "Hi there,",
+      "",
+      "Thanks for trying out Sangha Looper!",
+      "",
+      "You can grab the latest macOS release here:",
+      "",
+      SANGHA_RELEASES_PAGE_URL,
+      "",
+      "This is my first bit of self-released music software, and I'm really glad to have you on board. I'd love to hear where you are in the world and a bit about your music making — plus any links you can share if you feel inclined!",
+      "",
+      "Feel free to just reply to this email with any thoughts, questions, or bug reports.",
+      "",
+      "Warmly,",
+      "",
+      "Bill.",
+      "",
+      "-------",
+      "",
+      "My own music and other projects - billtribble.com",
+    ].join("\n");
+
+    html = `<div style="font-family:Inter,system-ui,-apple-system,sans-serif;line-height:1.6;color:#1d1d1f;max-width:560px">
+  <p>Hi there,</p>
+  <p>Thanks for trying out Sangha Looper!</p>
+  <p>You can grab the latest macOS release here:</p>
+  <p><a href="${SANGHA_RELEASES_PAGE_URL}" style="color:#008489;font-weight:600">${SANGHA_RELEASES_PAGE_URL}</a></p>
+  <p>This is my first bit of self-released music software, and I'm really glad to have you on board. I'd love to hear where you are in the world and a bit about your music making — plus any links you can share if you feel inclined!</p>
+  <p>Feel free to just reply to this email with any thoughts, questions, or bug reports.</p>
+  <p>Warmly,</p>
+  <p>Bill.</p>
+  <p style="color:#888;margin:18px 0 8px">-------</p>
+  <p style="font-size:13px;color:#555">My own music and other projects - <a href="https://billtribble.com" style="color:#008489">billtribble.com</a></p>
+</div>`;
+  }
 
   try {
     const payload = { from: fromAddr, to: [emailRaw], subject, text, html };
@@ -3113,7 +3197,7 @@ async function handlePostSanghaInterest(request, env, ctx, corsHeaders) {
   }
   scheduleSanghaWaitlistFlush(env, ctx);
 
-  const welcomeEmailSent = await sendSanghaDownloadLinkEmail(emailRaw, env);
+  const welcomeEmailSent = await sendSanghaDownloadLinkEmail(emailRaw, initialPlatform, env);
 
   return jsonResponse(
     {
@@ -3280,6 +3364,147 @@ async function handlePostWaitlistClick(request, env, corsHeaders) {
   );
 }
 
+function emptySanghaPlatformClickCounts() {
+  return { macos: 0, windows: 0, ios: 0, android: 0, total: 0 };
+}
+
+function accumulateSanghaPlatformClicks(rows) {
+  const out = emptySanghaPlatformClickCounts();
+  for (const r of rows || []) {
+    const key = String((r && r.platform) || "").toLowerCase();
+    const cnt = Math.max(0, Number((r && r.cnt) || 0));
+    if (VALID_SANGHA_PLATFORMS.has(key)) {
+      out[key] += cnt;
+      out.total += cnt;
+    }
+  }
+  return out;
+}
+
+async function querySanghaPlatformClicks(db, isOwnerVal, rangeKey, sinceIso) {
+  const [allRes, winRes] = await Promise.all([
+    db
+      .prepare(
+        `SELECT platform, COUNT(*) AS cnt
+         FROM sangha_platform_clicks
+         WHERE is_owner = ?
+         GROUP BY platform`
+      )
+      .bind(isOwnerVal)
+      .all(),
+    rangeKey === "all"
+      ? Promise.resolve(null)
+      : db
+          .prepare(
+            `SELECT platform, COUNT(*) AS cnt
+             FROM sangha_platform_clicks
+             WHERE is_owner = ? AND created_at >= ?
+             GROUP BY platform`
+          )
+          .bind(isOwnerVal, sinceIso)
+          .all(),
+  ]);
+  const all = accumulateSanghaPlatformClicks((allRes && allRes.results) || []);
+  const windowCounts =
+    rangeKey === "all" ? { ...all } : accumulateSanghaPlatformClicks((winRes && winRes.results) || []);
+  return { all, window: windowCounts };
+}
+
+async function handlePostSanghaPlatformClick(request, env, corsHeaders) {
+  const contentLength = Number(request.headers.get("content-length") || 0);
+  if (contentLength > 2048) {
+    return jsonResponse({ ok: false, error: "Payload too large" }, 413, corsHeaders);
+  }
+
+  let body;
+  try {
+    const rawText = await request.text();
+    if (!rawText || rawText.length > 2048) {
+      return jsonResponse({ ok: false, error: "Invalid payload size" }, 400, corsHeaders);
+    }
+    body = JSON.parse(rawText);
+  } catch (_) {
+    return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400, corsHeaders);
+  }
+
+  const ua = request.headers.get("user-agent") || "";
+  const allowLocalTestBot =
+    (env.ALLOW_LOCALHOST_ORIGIN === "1" || env.DEV_OUTBOX_ENABLED === "1") &&
+    Boolean(body && body.allow_test_bot === true);
+  if (BOT_UA_RE.test(ua) && !allowLocalTestBot) {
+    return jsonResponse({ ok: true, ignored: "bot" }, 200, corsHeaders);
+  }
+
+  const platform = stripCrLf((body && body.platform) || "", 32).toLowerCase();
+  if (!platform || !VALID_SANGHA_PLATFORMS.has(platform)) {
+    return jsonResponse({ ok: false, error: "Invalid platform selection" }, 400, corsHeaders);
+  }
+
+  const ipRaw = request.headers.get("cf-connecting-ip") || "0.0.0.0";
+  const salt = String(env.IP_HASH_SALT || "btmm-d1-default-salt-v1");
+  const ipHash = await sha256Hex(`${salt}:ip:${ipRaw}`, 20);
+
+  const rawSessionId = stripCrLf((body && (body.session_id || body.visitor_seed)) || "", 128);
+  let sessionHash = "";
+  let fallbackSessionHash = "";
+  if (rawSessionId && VISITOR_SEED_RE.test(rawSessionId)) {
+    const domainInput = `btmm-session-v1:${rawSessionId}`;
+    sessionHash = (await sha256Hex(domainInput, 24)).toLowerCase();
+    fallbackSessionHash = fallbackHash24(domainInput).toLowerCase();
+  } else {
+    sessionHash = (await sha256Hex(`${salt}:sess:${ipRaw}:${ua}`, 24)).toLowerCase();
+    fallbackSessionHash = sessionHash;
+  }
+
+  const cfCountry = stripCrLf(
+    (request.cf && request.cf.country) || request.headers.get("cf-ipcountry") || "",
+    8
+  ).toUpperCase();
+  const country = cfCountry && cfCountry !== "XX" ? cfCountry : "";
+
+  const nowDate = new Date();
+  const nowIso = nowDate.toISOString().replace(/\.\d{3}Z$/, "Z");
+  const oneHourAgoIso = new Date(nowDate.getTime() - 3600 * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+
+  const [rateRow, enrolledOwnerRow] = await Promise.all([
+    env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM sangha_platform_clicks WHERE ip_hash = ? AND created_at >= ?`
+    )
+      .bind(ipHash, oneHourAgoIso)
+      .first(),
+    env.DB.prepare(`SELECT 1 AS ok FROM music_map_owner_sessions WHERE session_hash IN (?, ?) LIMIT 1`)
+      .bind(sessionHash, fallbackSessionHash)
+      .first(),
+  ]);
+
+  if (Number((rateRow && rateRow.cnt) || 0) >= WAITLIST_CLICK_IP_HOURLY_CAP) {
+    return jsonResponse({ ok: false, error: "Rate limit exceeded" }, 429, corsHeaders);
+  }
+
+  const isOwnerRow = Boolean(body && body.is_owner) || Boolean(enrolledOwnerRow) ? 1 : 0;
+
+  await env.DB.prepare(
+    `INSERT INTO sangha_platform_clicks (
+       platform, session_hash, ip_hash, country, is_owner, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(session_hash, platform) DO UPDATE SET
+       updated_at = excluded.updated_at,
+       is_owner = MAX(is_owner, excluded.is_owner)`
+  )
+    .bind(platform, sessionHash, ipHash, country, isOwnerRow, nowIso, nowIso)
+    .run();
+
+  return jsonResponse(
+    {
+      ok: true,
+      platform,
+      is_owner: Boolean(isOwnerRow),
+    },
+    200,
+    corsHeaders
+  );
+}
+
 async function handleGetSanghaWaitlist(request, url, env, corsHeaders) {
   const auth = await verifyOwnerWaitlistAuth(request, env);
   const requireAuth = url.searchParams.get("require_auth") === "1";
@@ -3298,7 +3523,7 @@ async function handleGetSanghaWaitlist(request, url, env, corsHeaders) {
   const windowOnly = url.searchParams.get("window_only") === "1";
   const generatedAt = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 
-  const [totalRow, winRow, platAllRes, platWinRes, clickStats] = await Promise.all([
+  const [totalRow, winRow, platAllRes, platWinRes, clickStats, platformClickStats] = await Promise.all([
     env.DB.prepare(`SELECT COUNT(*) AS cnt FROM sangha_waitlist WHERE is_owner = ?`)
       .bind(isOwnerVal)
       .first(),
@@ -3328,6 +3553,7 @@ async function handleGetSanghaWaitlist(request, url, env, corsHeaders) {
           .bind(isOwnerVal, sinceIso)
           .all(),
     queryWaitlistClickCounts(env.DB, "sangha", isOwnerVal, rangeKey, sinceIso),
+    querySanghaPlatformClicks(env.DB, isOwnerVal, rangeKey, sinceIso),
   ]);
 
   const total = Number((totalRow && totalRow.cnt) || 0);
@@ -3358,6 +3584,8 @@ async function handleGetSanghaWaitlist(request, url, env, corsHeaders) {
         window_conversion_rate: windowConversionRate,
         by_platform: byPlatform,
         window_by_platform: windowByPlatform,
+        platform_clicks: platformClickStats.all,
+        window_platform_clicks: platformClickStats.window,
       },
       200,
       corsHeaders
@@ -3409,6 +3637,8 @@ async function handleGetSanghaWaitlist(request, url, env, corsHeaders) {
       window_conversion_rate: windowConversionRate,
       by_platform: byPlatform,
       window_by_platform: windowByPlatform,
+      platform_clicks: platformClickStats.all,
+      window_platform_clicks: platformClickStats.window,
       signups,
     },
     200,
@@ -4562,6 +4792,10 @@ export default {
 
     if (url.pathname === "/api/waitlist-click" && request.method === "POST") {
       return handlePostWaitlistClick(request, env, corsHeaders);
+    }
+
+    if (url.pathname === "/api/sangha-platform-click" && request.method === "POST") {
+      return handlePostSanghaPlatformClick(request, env, corsHeaders);
     }
 
     if (url.pathname === "/api/dwell" && request.method === "POST") {
