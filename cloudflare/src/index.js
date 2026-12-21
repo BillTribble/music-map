@@ -8,6 +8,7 @@
  */
 
 import { handleSanghaBugRequest } from "./sanghaBug.js";
+import { handleSiteContactRequest } from "./siteContact.js";
 import { handleAudioRangeStream, handleAwakeAudioRangeStream } from "./audioReleaseProxy.js";
 
 const VALID_EVENT_TYPES = new Set(["star", "unstar", "download", "request", "play", "play_end"]);
@@ -4797,6 +4798,15 @@ export default {
 
     if (url.pathname === "/api/sangha-platform-click" && request.method === "POST") {
       return handlePostSanghaPlatformClick(request, env, corsHeaders);
+    }
+
+    if (url.pathname === "/api/contact" && request.method === "POST") {
+      return handleSiteContactRequest(request, env, corsHeaders, {
+        deliverEmailPayload,
+        isOriginAllowed,
+        isSuccessfulDelivery,
+        sha256Hex,
+      });
     }
 
     if (url.pathname === "/api/dwell" && request.method === "POST") {
