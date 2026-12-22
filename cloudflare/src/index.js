@@ -8,7 +8,11 @@
  */
 
 import { handleSanghaBugRequest } from "./sanghaBug.js";
-import { handleSiteContactRequest } from "./siteContact.js";
+import {
+  flushFailedSiteContactMessages,
+  handleDeliveryHealthCheck,
+  handleSiteContactRequest,
+} from "./siteContact.js";
 import { handleAudioRangeStream, handleAwakeAudioRangeStream } from "./audioReleaseProxy.js";
 
 const VALID_EVENT_TYPES = new Set(["star", "unstar", "download", "request", "play", "play_end"]);
@@ -629,7 +633,8 @@ function encodeMimeSubject(subject) {
 
 function buildMimeMessage({ from, to, replyTo, subject, text, html }) {
   const boundary = `btmm_${crypto.randomUUID().replace(/-/g, "")}`;
-  const msgId = `<${crypto.randomUUID()}@music-map.workers.dev>`;
+  const msgIdDomain = (String(from || "").match(/@([A-Za-z0-9.-]+)/) || [])[1] || "alerts.billtribble.com";
+  const msgId = `<${crypto.randomUUID()}@${msgIdDomain}>`;
   const dateHdr = new Date().toUTCString();
   const crlfText = text.replace(/\r?\n/g, "\r\n");
   const crlfHtml = html.replace(/\r?\n/g, "\r\n");
@@ -815,26 +820,40 @@ async function deliverEmailPayload(mail, env) {
 
   if (!deliveredAll && env.EMAIL && typeof env.EMAIL.send === "function" && recipients.length) {
     try {
-      const fromMailbox = stripCrLf(env.NOTIFY_FROM_EMAIL || `noreply@${env.EMAIL_DOMAIN || "billtribble.com"}`, 160);
+      const fromMailbox = stripCrLf(env.NOTIFY_FROM_EMAIL || `noreply@${env.EMAIL_DOMAIN || "alerts.billtribble.com"}`, 160);
+      const fromName = stripCrLf(mail.fromName || "Bill Tribble Site", 80);
       const cleanFrom = fromMailbox.replace(/^.*<|>$/g, "");
       const { EmailMessage } = await import("cloudflare:email");
       let cfSent = 0;
+      const cfErrors = [];
       for (const rcpt of recipients) {
-        const rawMime = buildMimeMessage({
-          from: `Music Map <${cleanFrom}>`,
-          to: rcpt,
-          replyTo: mail.replyTo,
-          subject: mail.subject,
-          text: mail.text,
-          html: mail.html,
-        });
-        const message = new EmailMessage(cleanFrom, rcpt, rawMime);
-        await env.EMAIL.send(message);
-        cfSent++;
+        try {
+          const rawMime = buildMimeMessage({
+            from: `${fromName} <${cleanFrom}>`,
+            to: rcpt,
+            replyTo: mail.replyTo,
+            subject: mail.subject,
+            text: mail.text,
+            html: mail.html,
+          });
+          const message = new EmailMessage(cleanFrom, rcpt, rawMime);
+          await env.EMAIL.send(message);
+          cfSent++;
+        } catch (rcptErr) {
+          cfErrors.push(String(rcptErr && rcptErr.message ? rcptErr.message : rcptErr).slice(0, 100));
+        }
       }
-      statuses.push(`cf_email:sent:${cfSent}`);
+      if (cfSent === recipients.length) {
+        statuses.push(`cf_email:sent:${cfSent}`);
+        deliveredAll = true;
+      } else if (cfSent > 0) {
+        statuses.push(`cf_email:partial:${cfSent}/${recipients.length}${cfErrors.length ? `:${cfErrors[0]}` : ""}`);
+        deliveredAll = true;
+      } else {
+        statuses.push(`cf_email:err:${cfErrors[0] || "send_failed"}`);
+      }
     } catch (err) {
-      statuses.push(`cf_email:err:${String(err && err.message ? err.message : err).slice(0, 60)}`);
+      statuses.push(`cf_email:err:${String(err && err.message ? err.message : err).slice(0, 100)}`);
     }
   }
 
@@ -4719,8 +4738,17 @@ export default {
       return jsonResponse({ ok: false, error: "Forbidden origin" }, 403, corsHeaders);
     }
 
-    if (url.pathname === "/api/health" || url.pathname === "/") {
+    if (url.pathname === "/") {
       return jsonResponse({ ok: true, service: "music-map-events" }, 200, corsHeaders);
+    }
+
+    if (url.pathname === "/api/health") {
+      try {
+        await ensureSchema(env.DB);
+      } catch {
+        // Return degraded health status below even if schema check fails
+      }
+      return handleDeliveryHealthCheck(url, env, corsHeaders);
     }
 
     if (url.pathname === "/api/dev/outbox") {
@@ -4831,10 +4859,23 @@ export default {
             event.scheduledTime > 0
           ? event.scheduledTime
           : Date.now();
-    const work = Promise.all([
+    const tasks = [
       flushDueSanghaWaitlistNotifications(env, scheduledMs),
       flushDueGrooveExplorerWaitlistNotifications(env, scheduledMs),
-    ]).then(([sangha, grooveExplorer]) => ({ sangha, grooveExplorer }));
+    ];
+    if (Math.floor(scheduledMs / 60000) % 5 === 0) {
+      tasks.push(
+        flushFailedSiteContactMessages(env, {
+          deliverEmailPayload,
+          isSuccessfulDelivery,
+        })
+      );
+    }
+    const work = Promise.all(tasks).then(([sangha, grooveExplorer, siteContact]) => ({
+      sangha,
+      grooveExplorer,
+      ...(siteContact ? { siteContact } : {}),
+    }));
     if (ctx && typeof ctx.waitUntil === "function") {
       ctx.waitUntil(work);
     }
