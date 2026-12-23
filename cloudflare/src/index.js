@@ -4112,6 +4112,7 @@ const CANONICAL_GHIO_PROJECTS = {
   "/mac-signing-guide": { path: "/mac-signing-guide", title: "Mac Signing Guide" },
   "/music-style-studio": { path: "/music-style-studio", title: "Music Style Studio" },
   "/sprig": { path: "/sprig", title: "Sprig" },
+  "/spiral": { path: "/spiral", title: "Spiral" },
   "/design": { path: "/design", title: "Design" },
 };
 
@@ -4128,6 +4129,7 @@ const BTRIBBLE_SUBDOMAIN_TO_PROJECT = {
   "ai-impact.btribble.com": "/ai-impact",
   "macsigning.btribble.com": "/mac-signing-guide",
   "stylestudio.btribble.com": "/music-style-studio",
+  "spiral.btribble.com": "/spiral",
 };
 
 function resolveDwellHost(rawSite, origin, referer) {
