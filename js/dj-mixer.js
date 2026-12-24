@@ -244,18 +244,23 @@
         continue;
       }
       const m = GH_RELEASE_RE.exec(rawUrl);
-      if (m && corsBase && !proxyCoolingDown) {
+      if (m && corsBase) {
         const tag = m[1];
         const asset = m[2];
-        out.push({
-          url: `${corsBase}/api/audio/${tag}/${asset}`,
-          rawUrl,
-          mode: "webaudio",
-          isFullTrack: full,
-          viaProxy: true,
-        });
+        const proxyUrl = `${corsBase}/api/audio/${tag}/${asset}`;
+        if (!proxyCoolingDown) {
+          out.push({
+            url: proxyUrl,
+            rawUrl,
+            mode: "webaudio",
+            isFullTrack: full,
+            viaProxy: true,
+          });
+        }
+        // Keep untainted `<audio>` fallback routed through the Worker proxy so playback works even when GitHub returns 404
+        out.push({ url: proxyUrl, rawUrl, mode: "direct", isFullTrack: full, viaProxy: false });
       }
-      // Untainted direct HTMLAudioElement fallback guarantees playback NEVER fails or goes silent
+      // Untainted direct HTMLAudioElement last-resort fallback
       out.push({ url: rawUrl, rawUrl, mode: "direct", isFullTrack: full, viaProxy: false });
     }
     return out;
@@ -936,6 +941,24 @@
     const consume = Boolean(opts.consume);
     const curId = opts.anchorId && byId.has(opts.anchorId) ? opts.anchorId : resolveHistoryAnchorId();
 
+    if (typeof baseAudio.isTourMode === "function" && baseAudio.isTourMode() && typeof baseAudio.getTourStatus === "function") {
+      const st = baseAudio.getTourStatus(curId);
+      const nextTrack = st && st.nextTrack;
+      if (nextTrack && byId.has(nextTrack.id)) {
+        if (consume) {
+          if (curId) recordHistoryVisit(curId);
+          if (playHistory[playHistory.length - 1] !== nextTrack.id) playHistory.push(nextTrack.id);
+          if (playHistory.length > 500) playHistory.shift();
+          historyCursor = playHistory.length - 1;
+          visitedIds.add(nextTrack.id);
+          if (typeof baseAudio.syncHistorySelection === "function") {
+            try { baseAudio.syncHistorySelection(nextTrack.id); } catch (_) {}
+          }
+        }
+        return { track: byId.get(nextTrack.id), fromForwardHistory: false };
+      }
+    }
+
     let effHistory = playHistory;
     let effCursor = historyCursor;
     if (curId && (effCursor < 0 || effHistory[effCursor] !== curId)) {
@@ -1005,6 +1028,10 @@
       }
     }
     return { track: nextTrack, fromForwardHistory: false };
+  }
+
+  function isTourActive() {
+    return Boolean(typeof baseAudio.isTourMode === "function" && baseAudio.isTourMode());
   }
 
   function peekNextTrack(anchorId) {
@@ -1593,9 +1620,10 @@
     if (!deck) return;
 
     const isNextPsy = isPsychedailiesTrack(nextTrack);
+    const tourZero = isTourActive();
     const nextBounds = computeTrackBounds(nextTrack, true, 0);
-    const hasDropCue = !isNextPsy && Boolean(nextTrack.has_drop) && nextBounds.previewStart > 0.02;
-    const targetCue = isNextPsy
+    const hasDropCue = !isNextPsy && !tourZero && Boolean(nextTrack.has_drop) && nextBounds.previewStart > 0.02;
+    const targetCue = (isNextPsy || tourZero)
       ? 0
       : (plan && plan.blendType === "4x4-phrase-blend"
         ? gridB.cueInSec
@@ -1931,7 +1959,7 @@
         previewStart: b.previewStart,
         previewEnd: b.previewEnd,
         isFullTrack: Boolean(active.isFullTrack),
-        looping: !autoPlay,
+        looping: !autoPlay && !isTourActive(),
         autoPlay: Boolean(autoPlay),
         mushFadeActive: Boolean(active.mushFadeActive),
         mushFadeFactor: Number.isFinite(active.mushFadeFactor) ? active.mushFadeFactor : 1.0,
@@ -1958,7 +1986,7 @@
         previewStart: b.previewStart,
         previewEnd: b.previewEnd,
         isFullTrack: Boolean(pending.isFullTrack),
-        looping: !autoPlay,
+        looping: !autoPlay && !isTourActive(),
         autoPlay: Boolean(autoPlay),
         autoMixWindow: getAutoMixWindow(pending.trackId),
         mixInWindow: null,
@@ -1974,7 +2002,7 @@
         previewStart: lastPaused.previewStart,
         previewEnd: lastPaused.previewEnd,
         isFullTrack: Boolean(lastPaused.isFullTrack),
-        looping: !autoPlay,
+        looping: !autoPlay && !isTourActive(),
         autoPlay: Boolean(autoPlay),
         autoMixWindow: getAutoMixWindow(lastPaused.trackId),
         mixInWindow: null,
@@ -2063,7 +2091,7 @@
     if (active.seekPending !== null) return;
     if (active.stopIdx >= 0) return;
 
-    if (!autoPlay) {
+    if (!autoPlay && !isTourActive()) {
       cancelMushFade(active);
       if (active.isFullTrack) {
         el.loop = false;
@@ -2160,7 +2188,7 @@
 
     const gridA = outVoice.grid || getTrackGrid(outVoice.track);
     const isOutPsy = isPsychedailiesTrack(outVoice.track);
-    const isInPsy = isPsychedailiesTrack(inTrack);
+    const isInPsy = isPsychedailiesTrack(inTrack) || isTourActive();
     const curSecA = getVoiceCurrentTime(outVoice);
     const realDurA = outVoice.htmlAudio && Number.isFinite(outVoice.htmlAudio.duration) && outVoice.htmlAudio.duration > 0
       ? outVoice.htmlAudio.duration
@@ -2442,12 +2470,13 @@
       reusePrewarm && Number.isFinite(initEl.duration) ? initEl.duration : 0
     );
     const isPsy = isPsychedailiesTrack(tr);
-    const hasDropCue = !isPsy && Boolean(tr.has_drop) && initBounds.previewStart > 0.02;
+    const forceStartZero = isPsy || isTourActive();
+    const hasDropCue = !forceStartZero && Boolean(tr.has_drop) && initBounds.previewStart > 0.02;
 
     let baseStartSec = 0;
     if (typeof opts.startSec === "number" && Number.isFinite(opts.startSec)) {
       baseStartSec = Math.max(0, opts.startSec);
-    } else if (opts.fromStart || isPsy) {
+    } else if (opts.fromStart || forceStartZero) {
       baseStartSec = 0;
     } else if (transCfg.useCueInB) {
       baseStartSec = gridB.cueInSec;
@@ -2460,9 +2489,9 @@
     }
 
     // Snap manual blend cue to nearest bar/beat on incoming track + add beat-phase offset from outgoing track
-    // (Never skip past 0.0s on an incoming Psychedaily — post-024688 + post-024689)
+    // (Never skip past 0.0s on an incoming Psychedaily or Guided Tour track)
     let initialStartSec = baseStartSec;
-    if (!isPsy && transCfg.shouldBlend && opts.startSec === undefined && !opts.fromStart) {
+    if (!forceStartZero && transCfg.shouldBlend && opts.startSec === undefined && !opts.fromStart) {
       if (transCfg.snapStartToBarB) {
         const bIdx = Math.max(0, Math.round((baseStartSec - gridB.firstBarSec) / gridB.barSec));
         initialStartSec = gridB.firstBarSec + bIdx * gridB.barSec + transCfg.startSecOffsetB;
@@ -2513,7 +2542,7 @@
         opts.isManual && typeof opts.startSec === "number" && Number.isFinite(opts.startSec)
           ? initialStartSec
           : null,
-      loopWindowActive: initialStartSec <= initBounds.previewEnd + 0.05,
+      loopWindowActive: !isTourActive() && initialStartSec <= initBounds.previewEnd + 0.05,
       autoTransitionFired: false,
       autoPlan: null,
       mushFadeActive: false,
@@ -2631,7 +2660,7 @@
       const onEnded = () => {
         if (voice.disposed || active !== voice) return;
         if (voice.stopIdx >= 0) return;
-        if (!autoPlay) {
+        if (!autoPlay && !isTourActive()) {
           const b = getVoiceBounds(voice);
           voice.loopWindowActive = true;
           try {
@@ -2749,7 +2778,7 @@
       };
 
       try {
-        el.loop = !autoPlay && !voice.isFullTrack && voice.stopIdx < 0;
+        el.loop = !autoPlay && !isTourActive() && !voice.isFullTrack && voice.stopIdx < 0;
         if (!reuseExistingSrc || el.getAttribute("src") !== cand.url) {
           el.src = cand.url;
         } else if (voice.seekPending !== null && el.readyState >= 1) {
@@ -2942,8 +2971,8 @@
       }
       const b = getVoiceBounds(active);
       const cur = getVoiceCurrentTime(active);
-      active.loopWindowActive = cur <= b.previewEnd + 0.05;
-      active.htmlAudio.loop = !autoPlay && !active.isFullTrack && active.stopIdx < 0;
+      active.loopWindowActive = !isTourActive() && cur <= b.previewEnd + 0.05;
+      active.htmlAudio.loop = !autoPlay && !isTourActive() && !active.isFullTrack && active.stopIdx < 0;
     }
     notifyStateChange();
     return autoPlay;
@@ -2967,7 +2996,9 @@
     }
     const ma = typeof window !== "undefined" && window.ME_AUDIO ? window.ME_AUDIO : null;
     const playFn = ma && typeof ma.playTrack === "function" ? ma.playTrack : playTrack;
+    const tourOpts = isTourActive() ? { startSec: 0, fromStart: true } : {};
     playFn.call(ma, targetTrack, {
+      ...tourOpts,
       ...opts,
       isManual: true,
       fromHistoryNav: true,
@@ -2984,6 +3015,16 @@
   function prevSimilarTrack(opts = {}) {
     if (!tracksList.length) return null;
     const curId = resolveHistoryAnchorId();
+
+    if (typeof baseAudio.isTourMode === "function" && baseAudio.isTourMode() && typeof baseAudio.getTourStatus === "function") {
+      const st = baseAudio.getTourStatus(curId);
+      const prevTrack = st && st.prevTrack;
+      if (!prevTrack || !byId.has(prevTrack.id)) return null;
+      recordHistoryVisit(prevTrack.id);
+      visitedIds.add(prevTrack.id);
+      return applyManualSkipToTrack(byId.get(prevTrack.id), opts);
+    }
+
     if (curId && (historyCursor < 0 || playHistory[historyCursor] !== curId)) {
       recordHistoryVisit(curId);
     }
@@ -3104,6 +3145,46 @@
       skipNextSimilar: (opts) => nextSimilarTrack(opts),
       skipPrevSimilar: (opts) => prevSimilarTrack(opts),
       peekNextTrack: (id) => peekNextTrack(id),
+      isTourMode: () => (typeof baseAudio.isTourMode === "function" ? baseAudio.isTourMode() : false),
+      setTourMode: (val) => {
+        const nextVal = Boolean(val);
+        const res = typeof baseAudio.setTourMode === "function" ? baseAudio.setTourMode(nextVal) : nextVal;
+        if (nextVal) {
+          setAutoPlay(true);
+          if (typeof window !== "undefined" && window.BTMM_PLAYER && typeof window.BTMM_PLAYER.setAutoPlay === "function") {
+            window.BTMM_PLAYER.setAutoPlay(true, { fromMixer: true });
+          }
+          if (active && !active.disposed) {
+            active.loopWindowActive = false;
+            if (active.htmlAudio) active.htmlAudio.loop = false;
+          }
+        }
+        clearPrewarm(false);
+        if (active && !active.disposed) {
+          active.autoPlan = null;
+        }
+        notifyStateChange();
+        return res;
+      },
+      getTourStatus: (id) => (typeof baseAudio.getTourStatus === "function" ? baseAudio.getTourStatus(id || resolveHistoryAnchorId()) : null),
+      getTourEras: () => (typeof baseAudio.getTourEras === "function" ? baseAudio.getTourEras() : []),
+      jumpTourEra: (delta, opts) => {
+        if (typeof baseAudio.setTourMode === "function" && !baseAudio.isTourMode()) baseAudio.setTourMode(true);
+        const st = typeof baseAudio.getTourStatus === "function" ? baseAudio.getTourStatus(resolveHistoryAnchorId()) : null;
+        const targetEra = st && Array.isArray(st.eras) ? st.eras[st.eraRevIdx + (delta >= 0 ? 1 : -1)] : null;
+        if (!targetEra || !targetEra.firstTrackId || !byId.has(targetEra.firstTrackId)) return null;
+        recordHistoryVisit(targetEra.firstTrackId);
+        return applyManualSkipToTrack(byId.get(targetEra.firstTrackId), opts);
+      },
+      jumpToTourEraId: (eraId, opts) => {
+        if (!eraId) return null;
+        if (typeof baseAudio.setTourMode === "function" && !baseAudio.isTourMode()) baseAudio.setTourMode(true);
+        const st = typeof baseAudio.getTourStatus === "function" ? baseAudio.getTourStatus(resolveHistoryAnchorId()) : null;
+        const targetEra = st && Array.isArray(st.eras) ? st.eras.find((e) => e.id === eraId) : null;
+        if (!targetEra || !targetEra.firstTrackId || !byId.has(targetEra.firstTrackId)) return null;
+        recordHistoryVisit(targetEra.firstTrackId);
+        return applyManualSkipToTrack(byId.get(targetEra.firstTrackId), opts);
+      },
       getPlayHistory: () => ({ ids: playHistory.slice(), cursor: historyCursor }),
       syncHistorySelection: (id) => recordHistoryVisit(id),
       resetPlayHistory: () => {

@@ -66,6 +66,7 @@
     barsPerEra: 4,
     audioEnabled: true,
     audioVolume: 1.0,
+    onboardingOpen: false,
   };
 
   let animRafId = null;
@@ -604,6 +605,90 @@
     window.ME_AUDIO.toggleTrack(tid);
   }
 
+  // ---- Onboarding Stage & Backwards-Chronology Guided Tour ----
+  let onboardingLeaveTimer = 0;
+  const TOUR_STARTER_ID = "sketches_2026_1";
+
+  function openOnboardingStage() {
+    state.onboardingOpen = true;
+    if (typeof document === "undefined") return;
+    const stageEl = document.getElementById("onboarding-stage");
+    if (!stageEl) return;
+    if (onboardingLeaveTimer) {
+      clearTimeout(onboardingLeaveTimer);
+      onboardingLeaveTimer = 0;
+    }
+    stageEl.classList.remove("is-leaving");
+    stageEl.hidden = false;
+  }
+
+  function dismissOnboardingStage(immediate = false) {
+    state.onboardingOpen = false;
+    if (typeof document === "undefined") return;
+    const stageEl = document.getElementById("onboarding-stage");
+    if (!stageEl || stageEl.hidden) return;
+    if (onboardingLeaveTimer) clearTimeout(onboardingLeaveTimer);
+    if (immediate) {
+      stageEl.classList.remove("is-leaving");
+      stageEl.hidden = true;
+      return;
+    }
+    stageEl.classList.add("is-leaving");
+    onboardingLeaveTimer = setTimeout(() => {
+      onboardingLeaveTimer = 0;
+      if (!state.onboardingOpen) {
+        stageEl.hidden = true;
+        stageEl.classList.remove("is-leaving");
+      }
+    }, 260);
+  }
+
+  function startGuidedTour() {
+    if (state.animPlaying) stopAnimPlayback();
+    dismissOnboardingStage(false);
+    if (!isMapTab()) setTab("vibe");
+    const starterId = byId.has(TOUR_STARTER_ID)
+      ? TOUR_STARTER_ID
+      : ((window.ME_AUDIO && window.ME_AUDIO.getTourStatus && window.ME_AUDIO.getTourStatus().starterId) || (tracks[0] && tracks[0].id));
+    if (!starterId) return;
+    if (!state.audioEnabled) {
+      state.audioEnabled = true;
+      window.ME_AUDIO.setEnabled(true);
+      syncSettingsUi();
+    }
+    if (state.searchQuery) {
+      const si = document.getElementById("search-input");
+      const sw = document.getElementById("search-wrap");
+      if (si) si.value = "";
+      if (sw) sw.classList.remove("is-open");
+      applySearchFilter("");
+    }
+    if (window.ME_NODEMAP) {
+      if (typeof window.ME_NODEMAP.getShowSketches === "function" && window.ME_NODEMAP.getShowSketches() && typeof window.ME_NODEMAP.setShowSketches === "function") {
+        window.ME_NODEMAP.setShowSketches(false);
+      }
+      if (typeof window.ME_NODEMAP.setStarFilter === "function") {
+        window.ME_NODEMAP.setStarFilter(false);
+      }
+      window.ME_NODEMAP.setClusterFilter(null);
+      if (typeof window.ME_NODEMAP.resetCamera === "function") {
+        window.ME_NODEMAP.resetCamera();
+      }
+      window.ME_NODEMAP.focus(starterId);
+    }
+    if (window.BTMM_PLAYER) {
+      if (typeof window.BTMM_PLAYER.setAutoPlay === "function") {
+        window.BTMM_PLAYER.setAutoPlay(true);
+      }
+      window.BTMM_PLAYER.setCollapsed(false);
+      window.BTMM_PLAYER.select(starterId, { silent: true });
+    }
+    if (window.ME_AUDIO && typeof window.ME_AUDIO.setTourMode === "function") {
+      window.ME_AUDIO.setTourMode(true);
+    }
+    window.ME_AUDIO.playTrack(starterId, { startSec: 0, fromStart: true, isManual: true });
+  }
+
   function resolveSpacebarTargetTrack() {
     const playingId = window.ME_AUDIO.playing() || window.ME_AUDIO.pending();
     if (playingId) return playingId;
@@ -731,6 +816,24 @@
         return;
       }
 
+      if (ev.target.closest("#onboarding-play-btn")) {
+        startGuidedTour();
+        return;
+      }
+      if (ev.target.closest("#onboarding-skip-btn") || ev.target.id === "onboarding-stage") {
+        dismissOnboardingStage(false);
+        return;
+      }
+      if (ev.target.closest("#tour-hud-btn")) {
+        const isTour = Boolean(window.ME_AUDIO && typeof window.ME_AUDIO.isTourMode === "function" && window.ME_AUDIO.isTourMode());
+        if (isTour) {
+          window.ME_AUDIO.setTourMode(false);
+        } else {
+          startGuidedTour();
+        }
+        return;
+      }
+
       if (ev.target.closest("#anim-play")) { state.animPlaying ? stopAnimPlayback() : startAnimPlayback(); return; }
       if (ev.target.closest("#anim-prev")) { glideToStop(Math.round(state.animPos) - 1); return; }
       if (ev.target.closest("#anim-next")) { glideToStop(Math.round(state.animPos) + 1); return; }
@@ -805,20 +908,46 @@
       window.ME_AUDIO.setEnabled(state.audioEnabled);
     });
 
-    // Global Spacebar Play/Pause + Escape handler
+    // Global Spacebar Play/Pause + Tour Arrow Keys + Escape handler
     window.addEventListener("keydown", (ev) => {
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
       if (ev.key === "Escape") {
         if (searchWrap && searchWrap.classList.contains("is-open")) { closeSearch(); return; }
         if (settingsPop && !settingsPop.hidden) { settingsPop.hidden = true; settingsBtn.setAttribute("aria-expanded", "false"); return; }
         if (state.mobileNavOpen) { state.mobileNavOpen = false; buildSideNav(); return; }
+        if (state.onboardingOpen) { dismissOnboardingStage(false); return; }
         if (isMapTab() && window.ME_NODEMAP.selected()) { window.ME_NODEMAP.setClusterFilter(null); }
         return;
       }
+      if (isTextEditingTarget(document.activeElement) || isTextEditingTarget(ev.target)) return;
+      if (state.onboardingOpen && isMapTab() && (ev.code === "Space" || ev.key === " " || ev.key === "Enter")) {
+        if (!ev.target || !ev.target.closest || !ev.target.closest("button")) {
+          ev.preventDefault();
+          startGuidedTour();
+          return;
+        }
+      }
+      const inWaveform = Boolean(ev.target && ev.target.closest && ev.target.closest("[data-wave-wrap]"));
+      const tourOn = Boolean(window.ME_AUDIO && typeof window.ME_AUDIO.isTourMode === "function" && window.ME_AUDIO.isTourMode());
+      if (!inWaveform && tourOn && (ev.key === "ArrowRight" || ev.key === "ArrowLeft")) {
+        ev.preventDefault();
+        if (ev.shiftKey && typeof window.ME_AUDIO.jumpTourEra === "function") {
+          window.ME_AUDIO.jumpTourEra(ev.key === "ArrowRight" ? 1 : -1);
+        } else if (ev.key === "ArrowRight") {
+          window.ME_AUDIO.nextSimilarTrack();
+        } else {
+          window.ME_AUDIO.prevSimilarTrack();
+        }
+        return;
+      }
       if (ev.code === "Space" || ev.key === " ") {
-        if (isTextEditingTarget(document.activeElement) || isTextEditingTarget(ev.target)) return;
         ev.preventDefault();
         if (state.tab === "timeline-player" && state.animPlaying) {
           stopAnimPlayback();
+          return;
+        }
+        if (state.onboardingOpen && isMapTab()) {
+          startGuidedTour();
           return;
         }
         const targetTid = resolveSpacebarTargetTrack();
@@ -988,6 +1117,7 @@
     renderView();
 
     if (deepLinkTrack && typeof window !== "undefined") {
+      dismissOnboardingStage(true);
       if (deepLinkTrack.is_sketch && window.ME_NODEMAP && typeof window.ME_NODEMAP.setShowSketches === "function") {
         window.ME_NODEMAP.setShowSketches(true);
       }
@@ -1035,11 +1165,13 @@
       };
       window.addEventListener("pointerdown", onFirstGesture, true);
       window.addEventListener("keydown", onFirstGesture, true);
+    } else if (isMapTab() && typeof document !== "undefined") {
+      openOnboardingStage();
     }
 
     if (typeof window !== "undefined") {
       window.__APP_LOADED__ = true;
-      window.__APP_TEST__ = { state, DATA, VIEWS, MODE_LABELS, setTab, renderView, applyTheme, currentItems, getPinnedIdx, setPinnedIdx };
+      window.__APP_TEST__ = { state, DATA, VIEWS, MODE_LABELS, setTab, renderView, applyTheme, currentItems, getPinnedIdx, setPinnedIdx, startGuidedTour, openOnboardingStage, dismissOnboardingStage };
     }
   }
 

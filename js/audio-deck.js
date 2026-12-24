@@ -122,6 +122,20 @@
     return peakAudEnd;
   }
 
+  const AUDIO_GH_RELEASE_RE =
+    /^https?:\/\/github\.com\/BillTribble\/music-map\/releases\/download\/([^/?#]+)\/([^?#]+)$/i;
+
+  function toAudioProxyUrl(u) {
+    if (typeof u !== "string" || !u) return "";
+    const m = AUDIO_GH_RELEASE_RE.exec(u);
+    if (!m) return "";
+    const apiBase = String(
+      (typeof window !== "undefined" && window.MUSIC_MAP_EVENTS_API) ||
+        "https://music-map-events.billtribble.workers.dev"
+    ).replace(/\/+$/, "");
+    return apiBase ? `${apiBase}/api/audio/${m[1]}/${m[2]}` : "";
+  }
+
   function resolveTrackUrls(t) {
     if (!t) return [];
     if (typeof window !== "undefined" && typeof window.BTMM_LOCAL_AUDIO_MAP === "object" && window.BTMM_LOCAL_AUDIO_MAP) {
@@ -139,7 +153,12 @@
     const out = [];
     for (let i = 0; i < raw.length; i++) {
       const u = raw[i];
-      if (typeof u === "string" && u.length > 0 && out.indexOf(u) === -1) {
+      if (typeof u !== "string" || u.length === 0) continue;
+      const proxied = toAudioProxyUrl(u);
+      if (proxied && out.indexOf(proxied) === -1) {
+        out.push(proxied);
+      }
+      if (out.indexOf(u) === -1) {
         out.push(u);
       }
     }
@@ -151,11 +170,15 @@
     if (typeof window !== "undefined" && window.BTMM_LOCAL_AUDIO_MAP && window.BTMM_LOCAL_AUDIO_MAP[t.id] === url) {
       return true;
     }
-    return Boolean(
-      (t.stream_url && url === t.stream_url) ||
-      (t.mp3_320_url && url === t.mp3_320_url) ||
-      (t.mp3_url && url === t.mp3_url)
-    );
+    const candidates = [t.stream_url, t.mp3_320_url, t.mp3_url];
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i];
+      if (!c) continue;
+      if (url === c || url === toAudioProxyUrl(c)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function trackAudioUrl(t) {
@@ -199,6 +222,169 @@
     ];
   }
 
+  const TOUR_STARTER_ID = "sketches_2026_1";
+  const ALBUM_SLOT_ERAS = new Set(["lucid_crystal", "spirit_guides", "le_garage", "nihon_forever"]);
+  let tourMode = false;
+  let tourErasRev = [];
+  let tourSequence = [];
+
+  function isTourSketchTrack(tr) {
+    if (!tr) return true;
+    if (Boolean(tr.is_sketch)) return true;
+    if (typeof window !== "undefined" && typeof window.isTrackSketch === "function" && window.isTrackSketch(tr)) {
+      return true;
+    }
+    return false;
+  }
+
+  function buildBackwardsTourSequence() {
+    const cd = typeof window !== "undefined" && window.CORPUS_DATA;
+    const erasSrc = Array.isArray(cd && cd.eras) ? cd.eras : [];
+    tourErasRev = erasSrc.slice().reverse();
+    const byEra = new Map();
+    for (let i = 0; i < tracksList.length; i++) {
+      const tr = tracksList[i];
+      if (!tr || !tr.id || tr.is_ai || tr.is_spoken_word || isTourSketchTrack(tr)) continue;
+      const eid = String(tr.era || "");
+      if (!byEra.has(eid)) byEra.set(eid, []);
+      byEra.get(eid).push(tr);
+    }
+
+    const ordered = [];
+    const seen = new Set();
+    const pushTrack = (tr) => {
+      if (!tr || !tr.id || seen.has(tr.id) || isTourSketchTrack(tr)) return;
+      seen.add(tr.id);
+      ordered.push(tr);
+    };
+
+    if (byId.has(TOUR_STARTER_ID)) {
+      pushTrack(byId.get(TOUR_STARTER_ID));
+    }
+
+    tourErasRev.forEach((er) => {
+      const list = (byEra.get(er.id) || []).slice();
+      if (ALBUM_SLOT_ERAS.has(er.id)) {
+        list.sort((a, b) => (Number(a.slot) || 999) - (Number(b.slot) || 999));
+      } else {
+        list.sort((a, b) => {
+          const da = String(a.rendered_at || "");
+          const db = String(b.rendered_at || "");
+          if (da !== db) return db.localeCompare(da);
+          const ya = Number(a.year) || 0;
+          const yb = Number(b.year) || 0;
+          if (ya !== yb) return yb - ya;
+          return (Number(a.slot) || 999) - (Number(b.slot) || 999);
+        });
+      }
+      list.forEach(pushTrack);
+    });
+
+    for (let i = 0; i < tracksList.length; i++) {
+      const tr = tracksList[i];
+      if (tr && !tr.is_ai && !tr.is_spoken_word && !isTourSketchTrack(tr)) pushTrack(tr);
+    }
+    tourSequence = ordered;
+  }
+
+  function getEligibleTourTracks() {
+    if (!tourSequence.length) buildBackwardsTourSequence();
+    let list = tourSequence.filter(
+      (t) => !isTourSketchTrack(t) && isWalkEligible(t, false, { allowSpoken: false, anyTerritory: false, ignoreViewFilter: false })
+    );
+    if (list.length <= 1) {
+      list = tourSequence.filter(
+        (t) => !isTourSketchTrack(t) && isWalkEligible(t, false, { allowSpoken: false, anyTerritory: false, ignoreViewFilter: true })
+      );
+    }
+    return list.length ? list : tourSequence;
+  }
+
+  function getTourEras() {
+    const elig = getEligibleTourTracks();
+    const counts = new Map();
+    const firstByEra = new Map();
+    for (let i = 0; i < elig.length; i++) {
+      const eid = elig[i].era;
+      counts.set(eid, (counts.get(eid) || 0) + 1);
+      if (!firstByEra.has(eid)) firstByEra.set(eid, elig[i]);
+    }
+    return tourErasRev
+      .filter((er) => counts.get(er.id) > 0)
+      .map((er, revIdx) => ({
+        id: er.id,
+        label: er.label,
+        sublabel: er.sublabel,
+        revIdx,
+        count: counts.get(er.id) || 0,
+        firstTrackId: firstByEra.get(er.id) ? firstByEra.get(er.id).id : null,
+      }));
+  }
+
+  function getTourStatus(explicitTrackId) {
+    const curId = (explicitTrackId && byId.has(explicitTrackId)) ? explicitTrackId : resolveHistoryAnchorId();
+    const elig = getEligibleTourTracks();
+    const eras = getTourEras();
+    const idx = curId ? elig.findIndex((t) => t.id === curId) : -1;
+    const effIdx = idx >= 0 ? idx : 0;
+    const curTrack = elig[effIdx] || null;
+    const eraIdx = curTrack ? eras.findIndex((e) => e.id === curTrack.era) : -1;
+    const nextTrack = elig.length > 1 ? elig[(effIdx + 1) % elig.length] : curTrack;
+    const prevTrack = effIdx > 0 ? elig[effIdx - 1] : null;
+    return {
+      active: tourMode,
+      starterId: byId.has(TOUR_STARTER_ID) ? TOUR_STARTER_ID : (elig[0] ? elig[0].id : null),
+      index: effIdx,
+      total: elig.length,
+      eraId: curTrack ? curTrack.era : "",
+      eraRevIdx: eraIdx >= 0 ? eraIdx : 0,
+      totalEras: eras.length,
+      eras,
+      canPrevTrack: effIdx > 0,
+      canPrevEra: eraIdx > 0,
+      canNextEra: eraIdx >= 0 && eraIdx < eras.length - 1,
+      nextTrack,
+      prevTrack,
+    };
+  }
+
+  function setTourMode(val) {
+    const next = Boolean(val);
+    if (next && !autoPlay) {
+      autoPlay = true;
+    }
+    if (tourMode === next) return tourMode;
+    tourMode = next;
+    if (next && active && !active.disposed) {
+      active.loopWindowActive = false;
+      if (active.htmlAudio) active.htmlAudio.loop = false;
+    }
+    clearPrewarm(false);
+    notifyStateChange();
+    return tourMode;
+  }
+
+  function jumpTourEra(delta, opts = {}) {
+    if (!tourMode) setTourMode(true);
+    const st = getTourStatus();
+    const targetEra = st.eras[st.eraRevIdx + (delta >= 0 ? 1 : -1)];
+    if (!targetEra || !targetEra.firstTrackId || !byId.has(targetEra.firstTrackId)) return null;
+    const tr = byId.get(targetEra.firstTrackId);
+    recordHistoryVisit(tr.id);
+    return applyManualHistorySkip(tr, opts);
+  }
+
+  function jumpToTourEraId(eraId, opts = {}) {
+    if (!eraId) return null;
+    if (!tourMode) setTourMode(true);
+    const st = getTourStatus();
+    const targetEra = st.eras.find((e) => e.id === eraId);
+    if (!targetEra || !targetEra.firstTrackId || !byId.has(targetEra.firstTrackId)) return null;
+    const tr = byId.get(targetEra.firstTrackId);
+    recordHistoryVisit(tr.id);
+    return applyManualHistorySkip(tr, opts);
+  }
+
   function setTrackIndex(tracks, graphMeta) {
     tracksList = Array.isArray(tracks) ? tracks.slice() : [];
     byId = new Map(tracksList.map((t) => [t.id, t]));
@@ -206,6 +392,7 @@
       if (graphMeta.trackNear) explicitTrackNear = graphMeta.trackNear;
       if (graphMeta.trackMap) explicitTrackMap = graphMeta.trackMap;
     }
+    buildBackwardsTourSequence();
     fallbackVecCache.clear();
     const coordsLookup = getTrackMapLookup();
     for (let i = 0; i < tracksList.length; i++) {
@@ -916,7 +1103,7 @@
     const url = urls[0];
     const isFull = isUrlFullTrack(nextTrack, url);
     const prewarmBounds = computeTrackBounds(nextTrack, isFull, 0);
-    const targetStart = Boolean(nextTrack.has_drop) && prewarmBounds.previewStart > 0.02
+    const targetStart = (!tourMode && Boolean(nextTrack.has_drop) && prewarmBounds.previewStart > 0.02)
       ? prewarmBounds.previewStart
       : 0;
     const el = decks[standbyIdx];
@@ -1019,7 +1206,7 @@
     }
 
     if (active && !active.disposed && active.mushFadeActive) {
-      if (!autoPlay) {
+      if (!autoPlay && !tourMode) {
         cancelMushFade(active);
       } else {
         const pMush = clamp((now - active.mushFadeStartMs) / MUSH_FADE_MS, 0, 1);
@@ -1099,6 +1286,7 @@
     }
 
     playTrack(targetTrack, {
+      ...(tourMode ? { startSec: 0, fromStart: true } : {}),
       isManual: true,
       fromHistoryNav: true,
       crossfadeMs: fadeMs,
@@ -1112,6 +1300,25 @@
     const curId = opts.anchorId && byId.has(opts.anchorId)
       ? opts.anchorId
       : resolveHistoryAnchorId();
+
+    if (tourMode) {
+      const elig = getEligibleTourTracks();
+      if (!elig.length) return null;
+      const curIdx = curId ? elig.findIndex((t) => t.id === curId) : -1;
+      const nextTrack = curIdx >= 0 ? elig[(curIdx + 1) % elig.length] : elig[0];
+      if (!nextTrack) return null;
+      if (consume) {
+        if (curId) recordHistoryVisit(curId);
+        if (playHistory[playHistory.length - 1] !== nextTrack.id) {
+          playHistory.push(nextTrack.id);
+        }
+        if (playHistory.length > 500) playHistory.shift();
+        historyCursor = playHistory.length - 1;
+        visitedIds.add(nextTrack.id);
+      }
+      return { track: nextTrack, fromForwardHistory: false };
+    }
+
     const curTrack = curId ? byId.get(curId) : null;
     const curIsAi = Boolean(curTrack && curTrack.is_ai);
 
@@ -1196,6 +1403,19 @@
   function prevSimilarTrack(opts = {}) {
     if (!tracksList.length) return null;
     const curId = resolveHistoryAnchorId();
+
+    if (tourMode) {
+      const elig = getEligibleTourTracks();
+      if (!elig.length) return null;
+      const curIdx = curId ? elig.findIndex((t) => t.id === curId) : -1;
+      if (curIdx <= 0) return null;
+      const prevTrack = elig[curIdx - 1];
+      if (!prevTrack) return null;
+      recordHistoryVisit(prevTrack.id);
+      visitedIds.add(prevTrack.id);
+      return applyManualHistorySkip(prevTrack, opts);
+    }
+
     if (curId && (historyCursor < 0 || playHistory[historyCursor] !== curId)) {
       recordHistoryVisit(curId);
     }
@@ -1229,11 +1449,12 @@
     const fadeMs = opts.crossfadeMs === 0
       ? 0
       : (Number.isFinite(opts.crossfadeMs) ? Math.max(80, opts.crossfadeMs) : CROSSFADE_MS);
-    const nextHasDrop = Boolean(nextTrack.has_drop) && Number(nextTrack.preview_start_sec) > 0.02;
+    const nextHasDrop = !tourMode && Boolean(nextTrack.has_drop) && Number(nextTrack.preview_start_sec) > 0.02;
     playTrack(nextTrack, {
       fromAutoPlay: true,
       fromHistoryNav: Boolean(dec.fromForwardHistory),
-      fromStart: !nextHasDrop,
+      fromStart: tourMode || !nextHasDrop,
+      ...(tourMode ? { startSec: 0 } : {}),
       crossfadeMs: fadeMs,
     });
 
@@ -1271,7 +1492,7 @@
     // Do not auto-advance/loop-override while Timeline Animator owns era stop stepping
     if (active.stopIdx >= 0) return;
 
-    if (!autoPlay) {
+    if (!autoPlay && !tourMode) {
       // HARD REQUIREMENT (post-023316): when Auto-Play is OFF, never fade or shorten mush tracks!
       cancelMushFade(active);
       // Loop Mode (Auto-Play OFF): loop the snippet window [previewStart, previewEnd]
@@ -1466,7 +1687,7 @@
     let initialStartSec = 0;
     if (typeof opts.startSec === "number" && Number.isFinite(opts.startSec)) {
       initialStartSec = Math.max(0, opts.startSec);
-    } else if (opts.fromStart || isPsy || (opts.fromAutoPlay && !hasDropCue) || (tr.is_ai && !hasDropCue)) {
+    } else if (opts.fromStart || isPsy || tourMode || (opts.fromAutoPlay && !hasDropCue) || (tr.is_ai && !hasDropCue)) {
       initialStartSec = 0;
     } else {
       initialStartSec = initBounds.previewStart;
@@ -1558,7 +1779,7 @@
     const onEnded = () => {
       if (voice.disposed || active !== voice) return;
       if (voice.stopIdx >= 0) return;
-      if (!autoPlay) {
+      if (!autoPlay && !tourMode) {
         const b = getVoiceBounds(voice);
         voice.loopWindowActive = true;
         try {
@@ -1910,7 +2131,7 @@
     if (autoPlay === next) return autoPlay;
     autoPlay = next;
     if (active && !active.disposed && active.htmlAudio) {
-      if (!autoPlay) {
+      if (!autoPlay && !tourMode) {
         // Immediately cancel any active mush fade and restore full volume when Auto-play is turned OFF
         cancelMushFade(active);
         clearPrewarm(false);
@@ -1994,6 +2215,12 @@
     peekNextTrack: (id) => peekNextTrack(id),
     pickNextSimilarTrack: (id, opts) => pickNextSimilarTrack(id, opts),
     pickPrevSimilarTrack: (id, opts) => pickPrevSimilarTrack(id, opts),
+    isTourMode: () => tourMode,
+    setTourMode,
+    getTourStatus: (id) => getTourStatus(id),
+    getTourEras: () => getTourEras(),
+    jumpTourEra: (delta, opts) => jumpTourEra(delta, opts),
+    jumpToTourEraId: (eraId, opts) => jumpToTourEraId(eraId, opts),
     getPlayHistory: () => ({ ids: playHistory.slice(), cursor: historyCursor }),
     syncHistorySelection: (id) => recordHistoryVisit(id),
     resetPlayHistory: () => { playHistory.length = 0; historyCursor = -1; },

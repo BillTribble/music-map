@@ -14,12 +14,12 @@
   <title>Bill Tribble Music Map</title>
   <meta name="description" content="Interactive sonic atlas and evolutionary music map of Bill Tribble's catalog from 1997 to 2026 — Vibe clusters, Energy-Wave Era timeline, harmonic analysis, and full-track waveform player." />
   <meta property="og:type" content="website" />
-  <meta property="og:url" content="https://billtribble.github.io/music-map/" />
+  <meta property="og:url" content="https://musicmap.btribble.com/" />
   <meta property="og:site_name" content="Bill Tribble Music Map" />
   <meta property="og:title" content="Bill Tribble Music Map" />
   <meta property="og:description" content="Interactive sonic atlas of Bill Tribble's 1997–2026 music catalog — vibe clusters, era timeline, harmonic analysis, and full-track waveform player." />
-  <meta property="og:image" content="https://billtribble.github.io/music-map/og-music-map-player.png" />
-  <meta property="og:image:secure_url" content="https://billtribble.github.io/music-map/og-music-map-player.png" />
+  <meta property="og:image" content="https://musicmap.btribble.com/og-music-map-player.png" />
+  <meta property="og:image:secure_url" content="https://musicmap.btribble.com/og-music-map-player.png" />
   <meta property="og:image:type" content="image/png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
@@ -27,7 +27,7 @@
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Bill Tribble Music Map" />
   <meta name="twitter:description" content="Interactive sonic atlas of Bill Tribble's 1997–2026 music catalog — vibe clusters, era timeline, harmonic analysis, and full-track waveform player." />
-  <meta name="twitter:image" content="https://billtribble.github.io/music-map/og-music-map-player.png" />
+  <meta name="twitter:image" content="https://musicmap.btribble.com/og-music-map-player.png" />
   <meta name="twitter:image:alt" content="Bill Tribble Music Map showing colorful sonic vibe clusters alongside the active waveform track player" />
   <script type="application/ld+json">
     {
@@ -37,8 +37,8 @@
       "description": "Interactive sonic atlas of Bill Tribble's 1997–2026 music catalog — vibe clusters, era timeline, harmonic analysis, and full-track waveform player.",
       "applicationCategory": "MultimediaApplication",
       "operatingSystem": "Web",
-      "url": "https://billtribble.github.io/music-map/",
-      "image": "https://billtribble.github.io/music-map/og-music-map-player.png",
+      "url": "https://musicmap.btribble.com/",
+      "image": "https://musicmap.btribble.com/og-music-map-player.png",
       "author": {
         "@type": "Person",
         "name": "Bill Tribble",
@@ -108,7 +108,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,400,0..1,0&display=block" rel="stylesheet" />
   <link rel="stylesheet" href="css/gm3-color-tokens.css?v=20261125p2" />
   <link rel="stylesheet" href="css/app.css?v=20261125p2" />
-  <link rel="stylesheet" href="css/map.css?v=20261127p" />
+  <link rel="stylesheet" href="css/map.css?v=20261213g" />
   <link rel="stylesheet" href="css/views.css?v=20261126a" />
   <link rel="stylesheet" href="css/theme-personal.css?v=20261127i" />
   <script>
@@ -148,13 +148,14 @@
       } else {
         var gc = document.createElement("script");
         gc.setAttribute("data-goatcounter", "https://billtribble-com.goatcounter.com/count");
+        gc.setAttribute("data-goatcounter-settings", JSON.stringify({ path: "/music-map" + (location.pathname === "/" ? "" : location.pathname) }));
         gc.async = true;
         gc.src = "https://gc.zgo.at/count.js";
         document.head.appendChild(gc);
       }
     })();
   </script>
-  <script defer src="https://billtribble.github.io/dwell-beacon.js?v=20261130"></script>
+  <script defer src="https://lab.btribble.com/dwell-beacon.js?v=20261130"></script>
 </head>
 <body>
   <div id="boot-banner" class="boot-banner" hidden></div>
@@ -209,12 +210,32 @@
               <span class="ms" aria-hidden="true">auto_awesome</span>
               <span id="era-genai-btn-label" class="hud-btn-label" aria-hidden="true">Show Gen AI</span>
             </button>
+            <button id="tour-hud-btn" type="button" class="star-filter-btn tour-hud-btn" aria-pressed="false" aria-label="Guided tour">
+              <span class="ms" aria-hidden="true">history</span>
+              <span id="tour-btn-label" class="hud-btn-label" aria-hidden="true">Guided tour</span>
+            </button>
           </div>
           <div id="star-empty-msg" class="star-empty-msg" hidden>No starred tracks yet — tap ★ on any track</div>
         </div>
         <canvas id="map-canvas" class="map-canvas" aria-hidden="true"></canvas>
         <svg id="map-svg" class="map-svg" role="img" aria-label="Interactive Bill Tribble Music Map"></svg>
         <div id="map-hover-pill" class="map-hover-pill" hidden></div>
+
+        <div id="onboarding-stage" class="onboarding-stage" role="dialog" aria-modal="false" aria-labelledby="onboarding-title" hidden>
+          <div class="onboarding-card">
+            <button id="onboarding-skip-btn" type="button" class="icon-btn onboarding-close-btn" aria-label="Close and explore map" title="Explore map">
+              <span class="ms" aria-hidden="true">close</span>
+            </button>
+            <div class="onboarding-play-stage">
+              <span class="onboarding-play-halo" aria-hidden="true"></span>
+              <button id="onboarding-play-btn" type="button" class="onboarding-play-btn" aria-label="Click to play and start guided tour">
+                <span class="ms filled onboarding-play-icon" aria-hidden="true">play_arrow</span>
+              </button>
+            </div>
+            <h2 id="onboarding-title" class="onboarding-title">Click to play</h2>
+            <p class="onboarding-desc">Take a tour from recent sketches back through the archives</p>
+          </div>
+        </div>
       </section>
 
       <section id="analysis-shell" class="analysis-shell" hidden>
@@ -267,17 +288,17 @@
   <script src="js/data.js?v=20261127x"></script>
   <script src="js/events-client.js?v=20261125zc"></script>
   <script src="js/loudness.js?v=20261127u"></script>
-  <script src="js/audio-deck.js?v=20261127v"></script>
+  <script src="js/audio-deck.js?v=20261213e"></script>
   <script src="js/beatgrids.js?v=20261127w"></script>
-  <script src="js/dj-mixer.js?v=20261127v"></script>
+  <script src="js/dj-mixer.js?v=20261213d"></script>
   <script src="js/timeline-era.js?v=20261125zd"></script>
-  <script src="js/player-card.js?v=20261127w"></script>
+  <script src="js/player-card.js?v=20261213e"></script>
   <script src="js/map-physics.js?v=20261125zd"></script>
   <script src="js/map-labels.js?v=20261125zd"></script>
-  <script src="js/nodemap.js?v=20261127q"></script>
+  <script src="js/nodemap.js?v=20261213g"></script>
   <script src="js/views-harmony.js?v=20261127m"></script>
   <script src="js/views-evolution.js?v=20261126a"></script>
-  <script src="js/app.js?v=20261127x"></script>
+  <script src="js/app.js?v=20261213f"></script>
   <script src="js/theme.js?v=20261125y"></script>
   <script src="js/media-session.js?v=20261127r"></script>
 </body>

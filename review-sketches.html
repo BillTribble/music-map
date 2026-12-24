@@ -1200,12 +1200,21 @@
         const candidates = hasFullStream
           ? [rawTrack.stream_url, rawTrack.mp3_320_url, rawTrack.mp3_url]
           : [rawTrack.preview_url, rawTrack.file];
+        const ghRe = /^https?:\/\/github\.com\/BillTribble\/music-map\/releases\/download\/([^/?#]+)\/([^?#]+)$/i;
+        const apiBase = String(
+          (typeof window !== "undefined" && window.MUSIC_MAP_EVENTS_API) ||
+            "https://music-map-events.billtribble.workers.dev"
+        ).replace(/\/+$/, "");
         const out = [];
         for (let i = 0; i < candidates.length; i++) {
           const u = candidates[i];
-          if (typeof u === "string" && u.length > 0 && out.indexOf(u) === -1) {
-            out.push(u);
+          if (typeof u !== "string" || u.length === 0) continue;
+          const m = ghRe.exec(u);
+          if (m && apiBase) {
+            const proxied = apiBase + "/api/audio/" + m[1] + "/" + m[2];
+            if (out.indexOf(proxied) === -1) out.push(proxied);
           }
+          if (out.indexOf(u) === -1) out.push(u);
         }
         return out;
       }

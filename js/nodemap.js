@@ -53,8 +53,9 @@
   let starBtn = null;
   let sketchBtn = null;
   let eraGenAiBtn = null;
+  let tourBtn = null;
   let hudHintEl = null;
-  let hudHoverTarget = null; // "star" | "sketch" | "genai" | null
+  let hudHoverTarget = null; // "star" | "sketch" | "genai" | "tour" | null
   let starEmptyEl = null;
 
   let nodes = [];
@@ -848,13 +849,17 @@
     const starLbl = document.getElementById("star-btn-label");
     const sketchLbl = document.getElementById("sketch-btn-label");
     const genaiLbl = document.getElementById("era-genai-btn-label");
+    const tourLbl = document.getElementById("tour-btn-label");
     const genAiActive = isGenAiShown();
+    const tourActive = Boolean(window.ME_AUDIO && typeof window.ME_AUDIO.isTourMode === "function" && window.ME_AUDIO.isTourMode());
     if (starLbl) starLbl.textContent = starFilter ? "Starred only · On" : "Starred only";
     if (sketchLbl) sketchLbl.textContent = showSketches ? "Hide sketches" : "Show sketches";
     if (genaiLbl) genaiLbl.textContent = genAiActive ? "Hide Gen AI" : "Show Gen AI";
+    if (tourLbl) tourLbl.textContent = tourActive ? "Tour · On" : "Guided tour";
     if (starBtn) starBtn.classList.toggle("is-hint-open", hudHoverTarget === "star");
     if (sketchBtn) sketchBtn.classList.toggle("is-hint-open", hudHoverTarget === "sketch");
     if (eraGenAiBtn) eraGenAiBtn.classList.toggle("is-hint-open", hudHoverTarget === "genai");
+    if (tourBtn) tourBtn.classList.toggle("is-hint-open", hudHoverTarget === "tour");
   }
 
   function syncStarHud() {
@@ -874,6 +879,12 @@
       eraGenAiBtn.classList.toggle("is-active", genAiActive);
       eraGenAiBtn.setAttribute("aria-pressed", String(genAiActive));
       eraGenAiBtn.setAttribute("aria-label", genAiActive ? "Hide Gen AI" : "Show Gen AI");
+    }
+    if (tourBtn) {
+      const tourActive = Boolean(window.ME_AUDIO && typeof window.ME_AUDIO.isTourMode === "function" && window.ME_AUDIO.isTourMode());
+      tourBtn.classList.toggle("is-active", tourActive);
+      tourBtn.setAttribute("aria-pressed", String(tourActive));
+      tourBtn.setAttribute("aria-label", tourActive ? "Guided tour (active)" : "Guided tour");
     }
     updateHudHint();
     if (starEmptyEl) {
@@ -2475,6 +2486,21 @@
       eraGenAiBtn.addEventListener("blur", () => { if (hudHoverTarget === "genai") { hudHoverTarget = null; updateHudHint(); } });
     }
 
+    if (tourBtn) {
+      tourBtn.addEventListener("pointerenter", (ev) => {
+        if (ev.pointerType === "touch") return;
+        hudHoverTarget = "tour";
+        updateHudHint();
+      });
+      tourBtn.addEventListener("pointerleave", () => { if (hudHoverTarget === "tour") { hudHoverTarget = null; updateHudHint(); } });
+      tourBtn.addEventListener("focus", () => {
+        if (!tourBtn.matches || !tourBtn.matches(":focus-visible")) return;
+        hudHoverTarget = "tour";
+        updateHudHint();
+      });
+      tourBtn.addEventListener("blur", () => { if (hudHoverTarget === "tour") { hudHoverTarget = null; updateHudHint(); } });
+    }
+
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", () => {
         if (document.hidden) {
@@ -2571,6 +2597,26 @@
     drawFloatingLabels();
   }
 
+  function panEraViewToNode(tid) {
+    if (layout !== "era" || !tid || !nodeById.has(tid)) return;
+    const n = nodeById.get(tid);
+    const sx = n.tx * zoom.k + zoom.x;
+    const sy = n.ty * zoom.k + zoom.y;
+    if (vw > 800) {
+      const rightSafe = vw - 420;
+      if (sx < 72 || sx > Math.max(260, rightSafe)) {
+        zoom.x = (vw * 0.42) - n.tx * zoom.k;
+        clampZoom();
+      }
+    } else {
+      const botSafe = vh - 310;
+      if (sy < 72 || sy > Math.max(200, botSafe)) {
+        zoom.y = (vh * 0.32) - n.ty * zoom.k;
+        clampZoom();
+      }
+    }
+  }
+
   function setLayout(nextLay, animate = true) {
     stopMomentum();
     const norm = normLayoutName(nextLay);
@@ -2581,6 +2627,9 @@
     computeTargetPositions();
     zoom = defaultMapZoom();
     clampZoom();
+    if (norm === "era" && selectedId) {
+      panEraViewToNode(selectedId);
+    }
     buildEdges();
     tweenToTargets(animate);
     drawFloatingLabels();
@@ -3226,6 +3275,7 @@
     starBtn = document.getElementById("star-filter-btn");
     sketchBtn = document.getElementById("sketch-filter-btn");
     eraGenAiBtn = document.getElementById("era-genai-filter-btn");
+    tourBtn = document.getElementById("tour-hud-btn");
     hudHintEl = document.getElementById("map-hud-hint");
     starEmptyEl = document.getElementById("star-empty-msg");
     if (!mapWrap || !canvas || !svg) return;
@@ -3276,9 +3326,14 @@
     isCoasting: () => Boolean(physics && physics.isCoasting && physics.isCoasting()),
     getVelocity: () => (physics && physics.getVelocity ? physics.getVelocity() : { vx: 0, vy: 0, speed: 0, vLogK: 0, zoomSpeed: 0 }),
     selected: () => selectedId,
-    setSelectedSilent(tid) { selectedId = tid; paint(); },
+    setSelectedSilent(tid) {
+      selectedId = tid;
+      if (layout === "era" && tid) panEraViewToNode(tid);
+      paint();
+    },
     firstVisibleTrackId,
     setFilter(setOrNull) { stopMomentum(); filterSet = setOrNull; paint(); },
+    setStarFilter(val) { starFilter = Boolean(val); syncStarHud(); paint(); },
     setClusterFilter,
     setShowSketches,
     getShowSketches: () => showSketches,

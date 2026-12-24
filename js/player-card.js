@@ -255,6 +255,7 @@
     }
     return false;
   }
+  window.isTrackSketch = isSketch;
   window.isTrackWorkInProgress = isWorkInProgress;
 
   const CAMELOT_TO_SIMPLE_KEY = {
@@ -684,7 +685,8 @@
       t.has_drop &&
       getPreviewStart(t) > 0.05
     );
-    if (t.is_ai && !aiHasDropCue) {
+    const tourActive = Boolean(readTourStatus(t));
+    if (tourActive || (t.is_ai && !aiHasDropCue)) {
       winStart = 0;
       winEnd = timelineDur;
       hasPreviewWindow = false;
@@ -1312,6 +1314,16 @@
     }
 
     if (tier === "B") {
+      const toProxyDownloadUrl = (rawUrl, filename) => {
+        if (typeof rawUrl !== "string" || !rawUrl) return "";
+        const m = /^https?:\/\/github\.com\/BillTribble\/music-map\/releases\/download\/([^/?#]+)\/([^?#]+)$/i.exec(rawUrl);
+        if (!m) return rawUrl;
+        const apiBase = String(
+          (typeof window !== "undefined" && window.MUSIC_MAP_EVENTS_API) ||
+            "https://music-map-events.billtribble.workers.dev"
+        ).replace(/\/+$/, "");
+        return `${apiBase}/api/audio/${m[1]}/${m[2]}?download=1&filename=${encodeURIComponent(filename)}`;
+      };
       const mp3Url = t.mp3_320_url || t.mp3_url || "";
       const flacUrl = t.flac_url || "";
       const hasMp3 = Boolean(mp3Url);
@@ -1319,13 +1331,15 @@
       const safeBase = (t.title || t.id).replace(/[\\/:*?"<>|]/g, "");
       const safeMp3Filename = `Bill Tribble - ${safeBase}.mp3`;
       const safeFlacFilename = `Bill Tribble - ${safeBase}.flac`;
+      const mp3Href = hasMp3 ? toProxyDownloadUrl(mp3Url, safeMp3Filename) : "";
+      const flacHref = hasFlac ? toProxyDownloadUrl(flacUrl, safeFlacFilename) : "";
       const mp3Label = hasFlac ? "MP3" : "Download MP3";
       const flacLabel = hasMp3 ? "FLAC" : "Download FLAC";
       return `
         <div class="player-actions">
           <div class="player-cta-row">
-            ${hasMp3 ? `<a class="btn" href="${esc(mp3Url)}" download="${esc(safeMp3Filename)}" target="_blank" rel="noopener noreferrer" data-dl-kind="track-download-mp3" title="Download MP3">${BRAND_SVGS.download}<span>${mp3Label}</span></a>` : ""}
-            ${hasFlac ? `<a class="${hasMp3 ? "btn-secondary-pill" : "btn"}" href="${esc(flacUrl)}" download="${esc(safeFlacFilename)}" target="_blank" rel="noopener noreferrer" data-dl-kind="track-download-flac" title="Download lossless FLAC">${BRAND_SVGS.download}<span>${flacLabel}</span></a>` : ""}
+            ${hasMp3 ? `<a class="btn" href="${esc(mp3Href)}" download="${esc(safeMp3Filename)}" target="_blank" rel="noopener noreferrer" data-dl-kind="track-download-mp3" title="Download MP3">${BRAND_SVGS.download}<span>${mp3Label}</span></a>` : ""}
+            ${hasFlac ? `<a class="${hasMp3 ? "btn-secondary-pill" : "btn"}" href="${esc(flacHref)}" download="${esc(safeFlacFilename)}" target="_blank" rel="noopener noreferrer" data-dl-kind="track-download-flac" title="Download lossless FLAC">${BRAND_SVGS.download}<span>${flacLabel}</span></a>` : ""}
           </div>
         </div>`;
     }
@@ -1426,7 +1440,58 @@
       : "Auto-play off: looping snippet window (click to enable Auto-play)";
   }
 
+  function readTourStatus(t) {
+    const ma = typeof window !== "undefined" ? window.ME_AUDIO : null;
+    if (!ma || typeof ma.isTourMode !== "function" || !ma.isTourMode() || typeof ma.getTourStatus !== "function") {
+      return null;
+    }
+    return ma.getTourStatus(t && t.id ? t.id : selectedId);
+  }
+
+  function buildTourBarHtml(t) {
+    const st = readTourStatus(t);
+    if (!st || !st.active || !Array.isArray(st.eras) || !st.eras.length) return "";
+    const optsHtml = st.eras.map((er) => {
+      const sel = er.id === st.eraId ? " selected" : "";
+      const lbl = er.label === er.sublabel ? er.label : `${er.sublabel} · ${er.label}`;
+      return `<option value="${esc(er.id)}"${sel}>Tour · ${esc(lbl)} (${er.count})</option>`;
+    }).join("");
+    return `
+      <div class="mp-tour-bar" id="mp-tour-bar" role="group" aria-label="Guided tour era jump">
+        <button type="button" class="mp-tour-era-btn" data-tour-era="-1" ${st.canPrevEra ? "" : "disabled"} aria-label="Newer era" title="Jump to newer era (Shift + Left Arrow)">
+          <span class="ms" aria-hidden="true">chevron_left</span>
+          <span>Era</span>
+        </button>
+        <div class="mp-tour-select-wrap">
+          <select id="mp-tour-era-select" class="mp-tour-select" aria-label="Jump to era in tour">${optsHtml}</select>
+          <span class="ms mp-tour-chevron" aria-hidden="true">expand_more</span>
+        </div>
+        <button type="button" class="mp-tour-era-btn" data-tour-era="1" ${st.canNextEra ? "" : "disabled"} aria-label="Older era" title="Jump to older era (Shift + Right Arrow)">
+          <span>Era</span>
+          <span class="ms" aria-hidden="true">chevron_right</span>
+        </button>
+        <button type="button" class="mp-tour-exit-btn" data-tour-exit="1" aria-label="Switch from tour order to similar tracks" title="Exit tour order (return to similar tracks)">
+          <span class="ms" aria-hidden="true">close</span>
+        </button>
+      </div>`;
+  }
+
   function syncInPlaceButtons(t, snap) {
+    const tourSt = readTourStatus(t);
+    const prevLbl = tourSt
+      ? (tourSt.prevTrack ? `Newer in tour: ${tourSt.prevTrack.title}` : "At start of tour (2026)")
+      : "Previous similar track";
+    const nextLbl = tourSt && tourSt.nextTrack
+      ? `Next backwards in tour: ${tourSt.nextTrack.title}`
+      : "Next similar track";
+    cardEl.querySelectorAll("[data-player-prev]").forEach((b) => {
+      b.title = prevLbl;
+      b.setAttribute("aria-label", prevLbl);
+    });
+    cardEl.querySelectorAll("[data-player-next]").forEach((b) => {
+      b.title = nextLbl;
+      b.setAttribute("aria-label", nextLbl);
+    });
     cardEl.querySelectorAll("[data-player-play]").forEach((playBtn) => {
       playBtn.classList.toggle("is-playing", snap.isPlaying);
       playBtn.setAttribute("aria-label", snap.isPlaying ? "Pause" : "Play");
@@ -1538,7 +1603,9 @@
     const isPend = snap.isPend;
     const isStar = starred.has(t.id);
     const isReqSheetOpen = !collapsed && formOpenForId === t.id && !requestedIds.has(t.id);
-    const formStateKey = `${formOpenForId || ""}|${sendingId || ""}|${reqError}|${requestedIds.has(t.id) ? 1 : 0}|${infoOpen ? 1 : 0}`;
+    const tourSt = readTourStatus(t);
+    const tourSig = tourSt ? `1:${tourSt.eraId}:${tourSt.totalEras}:${tourSt.total}` : "0";
+    const formStateKey = `${formOpenForId || ""}|${sendingId || ""}|${reqError}|${requestedIds.has(t.id) ? 1 : 0}|${infoOpen ? 1 : 0}|${tourSig}`;
 
     if (lastRenderedTrackId === t.id && lastRenderedFormState === formStateKey) {
       const collapsedFlipped = lastRenderedCollapsed !== collapsed;
@@ -1703,6 +1770,7 @@
             <span>Auto-play</span>
           </button>
         </div>
+        ${buildTourBarHtml(t)}
       </div>
       <div id="mp-info-panel" class="mp-info-panel" ${infoOpen ? "" : "hidden"}>
         ${trackNote ? `<div class="mp-info-note">${esc(trackNote)}</div>` : ""}
@@ -1854,14 +1922,18 @@
     return null;
   }
 
-  function handleToggleAutoPlay() {
-    const next = !getAutoPlayEnabled();
+  function setAutoPlayPref(val, opts = {}) {
+    const next = Boolean(val);
     localAutoPlay = next;
     saveLocalAutoPlay();
-    if (typeof window !== "undefined" && window.ME_AUDIO && typeof window.ME_AUDIO.setAutoPlay === "function") {
+    if (!opts.fromMixer && typeof window !== "undefined" && window.ME_AUDIO && typeof window.ME_AUDIO.setAutoPlay === "function") {
       window.ME_AUDIO.setAutoPlay(next);
     }
     render();
+  }
+
+  function handleToggleAutoPlay() {
+    setAutoPlayPref(!getAutoPlayEnabled());
   }
 
   function buildTrackShareUrl(tid) {
@@ -2050,6 +2122,14 @@
       }
       if (ev.target.name === "note") draftNote = ev.target.value;
     });
+    cardEl.addEventListener("change", (ev) => {
+      if (ev.target && ev.target.id === "mp-tour-era-select") {
+        const ma = typeof window !== "undefined" ? window.ME_AUDIO : null;
+        if (ma && typeof ma.jumpToTourEraId === "function") {
+          ma.jumpToTourEraId(ev.target.value);
+        }
+      }
+    });
     cardEl.addEventListener("submit", (ev) => {
       const f = ev.target.closest("[data-req-form]");
       if (f) {
@@ -2210,6 +2290,20 @@
       if (ev.target.closest("[data-player-next]")) {
         ev.stopPropagation();
         handleSkipSimilar(1);
+        return;
+      }
+      const tourEraBtn = ev.target.closest("[data-tour-era]");
+      if (tourEraBtn) {
+        ev.stopPropagation();
+        const delta = Number(tourEraBtn.getAttribute("data-tour-era")) || 1;
+        const ma = typeof window !== "undefined" ? window.ME_AUDIO : null;
+        if (ma && typeof ma.jumpTourEra === "function") ma.jumpTourEra(delta);
+        return;
+      }
+      if (ev.target.closest("[data-tour-exit]")) {
+        ev.stopPropagation();
+        const ma = typeof window !== "undefined" ? window.ME_AUDIO : null;
+        if (ma && typeof ma.setTourMode === "function") ma.setTourMode(false);
         return;
       }
       const restartBtn = ev.target.closest("[data-player-restart]");
@@ -2379,6 +2473,7 @@
     starredCount: () => starred.size,
     isCollapsed: () => collapsed,
     setCollapsed(v) { setCollapsedState(v); },
+    setAutoPlay: setAutoPlayPref,
     nextSimilarTrack: () => handleSkipSimilar(1),
     prevSimilarTrack: () => handleSkipSimilar(-1),
     isInfoOpen: () => infoOpen,
