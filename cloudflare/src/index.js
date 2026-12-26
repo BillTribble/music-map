@@ -4181,7 +4181,7 @@ function parseMailingTopicsList(topicsStr) {
 
 function formatMailingTopicsLabel(topicsStr) {
   const list = parseMailingTopicsList(topicsStr);
-  const labels = list.map((t) => (t === "apps" ? "Musical apps" : "Gigs"));
+  const labels = list.map((t) => (t === "apps" ? "Music apps" : "Gigs"));
   return labels.join(" & ") || "Gigs";
 }
 
@@ -4282,7 +4282,7 @@ async function handlePostGigsList(request, env, corsHeaders, ctx) {
     : "gigs";
   if (topicsProvided && !normalizedTopics) {
     return jsonResponse(
-      { ok: false, error: "Please pick at least one option (Musical apps or Gigs)." },
+      { ok: false, error: "Please pick at least one option (Music apps or Gigs)." },
       400,
       corsHeaders
     );
