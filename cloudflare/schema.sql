@@ -209,6 +209,7 @@ CREATE TABLE IF NOT EXISTS gigs_list (
   name TEXT NOT NULL DEFAULT '',
   handle TEXT NOT NULL DEFAULT '',
   note TEXT NOT NULL DEFAULT '',
+  topics TEXT NOT NULL DEFAULT 'gigs',
   source TEXT NOT NULL DEFAULT 'manual',
   session_hash TEXT NOT NULL DEFAULT '',
   ip_hash TEXT NOT NULL DEFAULT '',
@@ -216,7 +217,8 @@ CREATE TABLE IF NOT EXISTS gigs_list (
   is_owner INTEGER NOT NULL DEFAULT 0,
   unsubscribe_token TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+  notified_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_gigs_list_created ON gigs_list(created_at DESC, id DESC);

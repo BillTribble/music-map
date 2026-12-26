@@ -175,6 +175,29 @@ async function ensureSanghaWaitlistSchema(db) {
     .run();
 }
 
+async function ensureGigsListSchema(db) {
+  if (!db) return;
+  const row = await db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'gigs_list'`)
+    .first();
+  const ddl = String((row && row.sql) || "");
+  if (!ddl) return;
+
+  const needsTopics = !/\btopics\b/i.test(ddl);
+  const needsNotifiedAt = !/\bnotified_at\b/i.test(ddl);
+  const stmts = [];
+  if (needsTopics) {
+    stmts.push(db.prepare(`ALTER TABLE gigs_list ADD COLUMN topics TEXT NOT NULL DEFAULT 'gigs'`));
+  }
+  if (needsNotifiedAt) {
+    stmts.push(db.prepare(`ALTER TABLE gigs_list ADD COLUMN notified_at TEXT`));
+    stmts.push(db.prepare(`UPDATE gigs_list SET notified_at = created_at WHERE notified_at IS NULL`));
+  }
+  if (stmts.length) {
+    await db.batch(stmts);
+  }
+}
+
 async function ensureSchema(db) {
   if (!db) return;
   const isNativeD1 = Boolean(db.constructor && db.constructor.name === "D1Database");
@@ -354,6 +377,7 @@ async function ensureSchema(db) {
         name TEXT NOT NULL DEFAULT '',
         handle TEXT NOT NULL DEFAULT '',
         note TEXT NOT NULL DEFAULT '',
+        topics TEXT NOT NULL DEFAULT 'gigs',
         source TEXT NOT NULL DEFAULT 'manual',
         session_hash TEXT NOT NULL DEFAULT '',
         ip_hash TEXT NOT NULL DEFAULT '',
@@ -361,7 +385,8 @@ async function ensureSchema(db) {
         is_owner INTEGER NOT NULL DEFAULT 0,
         unsubscribe_token TEXT NOT NULL,
         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+        notified_at TEXT
       )
     `),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_gigs_list_created ON gigs_list(created_at DESC, id DESC)`),
@@ -482,6 +507,7 @@ async function ensureSchema(db) {
   }
 
   await ensureSanghaWaitlistSchema(db);
+  await ensureGigsListSchema(db);
 
   await db.batch([
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_mm_events_created ON music_map_events(created_at DESC, id DESC)`),
@@ -4120,7 +4146,101 @@ async function handleGetGrooveExplorerWaitlist(request, url, env, corsHeaders) {
   );
 }
 
-async function handlePostGigsList(request, env, corsHeaders) {
+const MAILING_LIST_VALID_TOPICS = ["apps", "gigs"];
+
+function normalizeMailingTopics(raw, fallback = "gigs") {
+  if (raw === undefined || raw === null) return fallback;
+  let items = [];
+  if (Array.isArray(raw)) {
+    items = raw;
+  } else if (typeof raw === "string") {
+    items = raw.split(/[,\s]+/);
+  } else {
+    return fallback;
+  }
+  const set = new Set();
+  for (const item of items) {
+    const t = String(item || "").trim().toLowerCase();
+    if (t === "apps" || t === "musical_apps" || t === "musical-apps" || t === "music-apps") {
+      set.add("apps");
+    } else if (t === "gigs" || t === "events") {
+      set.add("gigs");
+    } else if (t === "both" || t === "all") {
+      set.add("apps");
+      set.add("gigs");
+    }
+  }
+  const ordered = MAILING_LIST_VALID_TOPICS.filter((t) => set.has(t));
+  return ordered.join(",");
+}
+
+function parseMailingTopicsList(topicsStr) {
+  const norm = normalizeMailingTopics(topicsStr, "gigs");
+  return norm ? norm.split(",") : ["gigs"];
+}
+
+function formatMailingTopicsLabel(topicsStr) {
+  const list = parseMailingTopicsList(topicsStr);
+  const labels = list.map((t) => (t === "apps" ? "Musical apps" : "Gigs"));
+  return labels.join(" & ") || "Gigs";
+}
+
+function buildMailingListSignupEmail(rec) {
+  const ownerPrefix = rec.is_owner ? "[Owner test] " : "";
+  const topicsLabel = formatMailingTopicsLabel(rec.topics);
+  const actionWord = rec.is_update ? "updated" : "joined";
+  const subject = `${ownerPrefix}✉ Mailing list (${topicsLabel}): ${rec.email_raw}`;
+  const headline = `${ownerPrefix}${rec.email_raw} ${actionWord} the mailing list (${topicsLabel})`;
+  const statsUrl = "https://lab.btribble.com/stats/";
+  const replyMailtoHref = `mailto:${encodeURIComponent(rec.email_raw)}?subject=${encodeURIComponent(
+    "Thanks for signing up — Bill Tribble"
+  )}`;
+
+  const text = [
+    headline,
+    `Subscriber: ${rec.email_raw}`,
+    `Topics: ${topicsLabel}`,
+    `Audience: ${rec.is_owner ? "Owner test (is_owner=1)" : "Visitor"}`,
+    `Source: ${rec.source}`,
+    `Visitor list total: ${rec.visitor_total}`,
+    `Country / Time: ${rec.country || "Unknown"} · ${rec.created_at}`,
+    `Stats: ${statsUrl}`,
+  ].join("\n");
+
+  const html = `<div style="font-family:Inter,system-ui,sans-serif;line-height:1.5;color:#1d1d1f">
+    <h2 style="margin:0 0 12px">${escHtml(headline)}</h2>
+    <p><strong>Subscriber:</strong> <a href="${escHtml(replyMailtoHref)}">${escHtml(rec.email_raw)}</a></p>
+    <p><strong>Topics:</strong> ${escHtml(topicsLabel)}</p>
+    <p><strong>Audience:</strong> ${escHtml(rec.is_owner ? "Owner test (excluded from Visitor stats)" : "Visitor")}</p>
+    <p><strong>Visitor list total:</strong> ${Number(rec.visitor_total || 0)}</p>
+    <p><strong>Source · Country · Time:</strong> ${escHtml(rec.source || "billtribble.com")} · ${escHtml(rec.country || "Unknown")} · ${escHtml(rec.created_at)}</p>
+    <p><a href="${escHtml(statsUrl)}">Open /stats/ Mailing list</a></p>
+  </div>`;
+
+  return {
+    dispatchEventType: "mailing_list_signup",
+    subject,
+    headline,
+    deepLink: "https://billtribble.com/#mailing-list",
+    statsUrl,
+    replyTo: rec.email_raw,
+    replyMailtoHref,
+    text,
+    html,
+    meta: {
+      event_type: "mailing_list_signup",
+      email: rec.email_raw,
+      topics: rec.topics,
+      source: rec.source || "billtribble.com",
+      country: rec.country || "",
+      is_owner: rec.is_owner ? 1 : 0,
+      visitor_total: Number(rec.visitor_total || 0),
+      created_at: rec.created_at,
+    },
+  };
+}
+
+async function handlePostGigsList(request, env, corsHeaders, ctx) {
   const contentLength = Number(request.headers.get("content-length") || 0);
   if (contentLength > 4096) {
     return jsonResponse({ ok: false, error: "Payload too large" }, 413, corsHeaders);
@@ -4154,6 +4274,18 @@ async function handlePostGigsList(request, env, corsHeaders) {
     domainPart.endsWith(".")
   ) {
     return jsonResponse({ ok: false, error: "Please enter a valid email address." }, 400, corsHeaders);
+  }
+
+  const topicsProvided = body && body.topics !== undefined && body.topics !== null;
+  const normalizedTopics = topicsProvided
+    ? normalizeMailingTopics(body.topics, "")
+    : "gigs";
+  if (topicsProvided && !normalizedTopics) {
+    return jsonResponse(
+      { ok: false, error: "Please pick at least one option (Musical apps or Gigs)." },
+      400,
+      corsHeaders
+    );
   }
 
   const auth = await verifyOwnerWaitlistAuth(request, env);
@@ -4193,7 +4325,7 @@ async function handlePostGigsList(request, env, corsHeaders) {
   const isOwnerVal = clientOwnerFlag ? 1 : 0;
 
   const existing = await env.DB.prepare(
-    `SELECT id, name, handle, note, is_owner FROM gigs_list WHERE email_norm = ? LIMIT 1`
+    `SELECT id, name, handle, note, topics, is_owner FROM gigs_list WHERE email_norm = ? LIMIT 1`
   )
     .bind(emailNorm)
     .first();
@@ -4202,13 +4334,20 @@ async function handlePostGigsList(request, env, corsHeaders) {
     const nextName = name || existing.name || "";
     const nextHandle = handle || existing.handle || "";
     const nextNote = note || existing.note || "";
+    const nextTopics = topicsProvided
+      ? normalizedTopics
+      : normalizeMailingTopics(existing.topics, "gigs");
     const nextIsOwner = Number(existing.is_owner || 0) === 1 || isOwnerVal === 1 ? 1 : 0;
     await env.DB.prepare(
-      `UPDATE gigs_list SET name = ?, handle = ?, note = ?, is_owner = ?, updated_at = ? WHERE id = ?`
+      `UPDATE gigs_list SET name = ?, handle = ?, note = ?, topics = ?, is_owner = ?, updated_at = ? WHERE id = ?`
     )
-      .bind(nextName, nextHandle, nextNote, nextIsOwner, nowIso, existing.id)
+      .bind(nextName, nextHandle, nextNote, nextTopics, nextIsOwner, nowIso, existing.id)
       .run();
-    return jsonResponse({ ok: true, status: "updated" }, 200, corsHeaders);
+    return jsonResponse(
+      { ok: true, status: "updated", topics: parseMailingTopicsList(nextTopics) },
+      200,
+      corsHeaders
+    );
   }
 
   if (!auth.valid) {
@@ -4228,11 +4367,12 @@ async function handlePostGigsList(request, env, corsHeaders) {
   }
 
   const unsubscribeToken = randomHexToken(16);
+  const initialNotifiedAt = source === "manual" ? nowIso : null;
   await env.DB.prepare(
     `INSERT OR IGNORE INTO gigs_list (
-       email_norm, email_raw, name, handle, note, source, session_hash, ip_hash, country,
-       is_owner, unsubscribe_token, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       email_norm, email_raw, name, handle, note, topics, source, session_hash, ip_hash, country,
+       is_owner, unsubscribe_token, created_at, updated_at, notified_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       emailNorm,
@@ -4240,6 +4380,7 @@ async function handlePostGigsList(request, env, corsHeaders) {
       name,
       handle,
       note,
+      normalizedTopics,
       source,
       sessionHash,
       ipHash,
@@ -4247,11 +4388,47 @@ async function handlePostGigsList(request, env, corsHeaders) {
       isOwnerVal,
       unsubscribeToken,
       nowIso,
-      nowIso
+      nowIso,
+      initialNotifiedAt
     )
     .run();
 
-  return jsonResponse({ ok: true, status: "created" }, 200, corsHeaders);
+  if (source !== "manual") {
+    const notifyWork = (async () => {
+      try {
+        const totalRow = await env.DB.prepare(
+          `SELECT COUNT(*) AS cnt FROM gigs_list WHERE is_owner = 0`
+        ).first();
+        const mail = buildMailingListSignupEmail({
+          email_raw: emailRaw,
+          topics: normalizedTopics,
+          source,
+          country,
+          is_owner: isOwnerVal,
+          visitor_total: Number((totalRow && totalRow.cnt) || 0),
+          created_at: nowIso,
+          is_update: false,
+        });
+        const status = await deliverEmailPayload(mail, env);
+        if (isSuccessfulDelivery(status)) {
+          await env.DB.prepare(`UPDATE gigs_list SET notified_at = ? WHERE email_norm = ?`)
+            .bind(nowIso, emailNorm)
+            .run();
+        }
+      } catch (_) {}
+    })();
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(notifyWork);
+    } else {
+      await notifyWork;
+    }
+  }
+
+  return jsonResponse(
+    { ok: true, status: "created", topics: parseMailingTopicsList(normalizedTopics) },
+    200,
+    corsHeaders
+  );
 }
 
 async function handleGetGigsList(request, url, env, corsHeaders) {
@@ -4272,7 +4449,7 @@ async function handleGetGigsList(request, url, env, corsHeaders) {
   const windowOnly = url.searchParams.get("window_only") === "1";
   const generatedAt = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 
-  const [totalRow, winRow] = await Promise.all([
+  const [totalRow, winRow, topicRowsRes] = await Promise.all([
     env.DB.prepare(`SELECT COUNT(*) AS cnt FROM gigs_list WHERE is_owner = ?`)
       .bind(isOwnerVal)
       .first(),
@@ -4283,10 +4460,25 @@ async function handleGetGigsList(request, url, env, corsHeaders) {
         )
           .bind(isOwnerVal, sinceIso)
           .first(),
+    env.DB.prepare(
+      `SELECT topics, COUNT(*) AS cnt FROM gigs_list WHERE is_owner = ? GROUP BY topics`
+    )
+      .bind(isOwnerVal)
+      .all(),
   ]);
 
   const total = Number((totalRow && totalRow.cnt) || 0);
   const windowCount = rangeKey === "all" ? total : Number((winRow && winRow.cnt) || 0);
+  const topicCounts = { apps: 0, gigs: 0, both: 0 };
+  for (const tr of (topicRowsRes && topicRowsRes.results) || []) {
+    const cnt = Number(tr.cnt || 0);
+    const list = parseMailingTopicsList(tr.topics);
+    const hasApps = list.includes("apps");
+    const hasGigs = list.includes("gigs");
+    if (hasApps) topicCounts.apps += cnt;
+    if (hasGigs) topicCounts.gigs += cnt;
+    if (hasApps && hasGigs) topicCounts.both += cnt;
+  }
 
   if (!auth.valid) {
     return jsonResponse(
@@ -4298,6 +4490,7 @@ async function handleGetGigsList(request, url, env, corsHeaders) {
         range: rangeKey,
         total,
         window_count: windowCount,
+        topic_counts: topicCounts,
       },
       200,
       corsHeaders
@@ -4306,12 +4499,12 @@ async function handleGetGigsList(request, url, env, corsHeaders) {
 
   const signupsSql =
     windowOnly && rangeKey !== "all"
-      ? `SELECT id, email_raw, name, handle, note, source, country, is_owner, created_at, updated_at
+      ? `SELECT id, email_raw, name, handle, note, topics, source, country, is_owner, created_at, updated_at
          FROM gigs_list
          WHERE is_owner = ? AND created_at >= ?
          ORDER BY created_at DESC, id DESC
          LIMIT 500`
-      : `SELECT id, email_raw, name, handle, note, source, country, is_owner, created_at, updated_at
+      : `SELECT id, email_raw, name, handle, note, topics, source, country, is_owner, created_at, updated_at
          FROM gigs_list
          WHERE is_owner = ?
          ORDER BY created_at DESC, id DESC
@@ -4322,19 +4515,24 @@ async function handleGetGigsList(request, url, env, corsHeaders) {
       ? await env.DB.prepare(signupsSql).bind(isOwnerVal, sinceIso).all()
       : await env.DB.prepare(signupsSql).bind(isOwnerVal).all();
 
-  const signups = ((rowsRes && rowsRes.results) || []).map((r) => ({
-    id: Number(r.id),
-    email: r.email_raw,
-    name: r.name || "",
-    handle: r.handle || "",
-    note: r.note || "",
-    source: r.source || "manual",
-    country: r.country || "",
-    is_owner: Number(r.is_owner || 0),
-    in_window: rangeKey === "all" ? true : String(r.created_at || "") >= sinceIso,
-    created_at: r.created_at,
-    updated_at: r.updated_at,
-  }));
+  const signups = ((rowsRes && rowsRes.results) || []).map((r) => {
+    const topicsList = parseMailingTopicsList(r.topics);
+    return {
+      id: Number(r.id),
+      email: r.email_raw,
+      name: r.name || "",
+      handle: r.handle || "",
+      note: r.note || "",
+      topics: topicsList.join(","),
+      topics_list: topicsList,
+      source: r.source || "manual",
+      country: r.country || "",
+      is_owner: Number(r.is_owner || 0),
+      in_window: rangeKey === "all" ? true : String(r.created_at || "") >= sinceIso,
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+    };
+  });
 
   return jsonResponse(
     {
@@ -4345,6 +4543,7 @@ async function handleGetGigsList(request, url, env, corsHeaders) {
       range: rangeKey,
       total,
       window_count: windowCount,
+      topic_counts: topicCounts,
       signups,
     },
     200,
@@ -5079,13 +5278,18 @@ export default {
     }
 
     if (
-      (url.pathname === "/api/gigs-list" || url.pathname === "/api/gigs-interest") &&
+      (url.pathname === "/api/gigs-list" ||
+        url.pathname === "/api/gigs-interest" ||
+        url.pathname === "/api/mailing-list") &&
       request.method === "POST"
     ) {
-      return handlePostGigsList(request, env, corsHeaders);
+      return handlePostGigsList(request, env, corsHeaders, ctx);
     }
 
-    if (url.pathname === "/api/gigs-list" && request.method === "GET") {
+    if (
+      (url.pathname === "/api/gigs-list" || url.pathname === "/api/mailing-list") &&
+      request.method === "GET"
+    ) {
       return handleGetGigsList(request, url, env, corsHeaders);
     }
 
