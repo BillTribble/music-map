@@ -347,6 +347,27 @@ async function ensureSchema(db) {
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_ge_waitlist_owner_created ON groove_explorer_waitlist(is_owner, created_at DESC, id DESC)`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_ge_waitlist_ip_created ON groove_explorer_waitlist(ip_hash, created_at DESC)`),
     db.prepare(`
+      CREATE TABLE IF NOT EXISTS gigs_list (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        email_norm TEXT NOT NULL UNIQUE,
+        email_raw TEXT NOT NULL,
+        name TEXT NOT NULL DEFAULT '',
+        handle TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT 'manual',
+        session_hash TEXT NOT NULL DEFAULT '',
+        ip_hash TEXT NOT NULL DEFAULT '',
+        country TEXT NOT NULL DEFAULT '',
+        is_owner INTEGER NOT NULL DEFAULT 0,
+        unsubscribe_token TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+      )
+    `),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_gigs_list_created ON gigs_list(created_at DESC, id DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_gigs_list_owner_created ON gigs_list(is_owner, created_at DESC, id DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_gigs_list_ip_created ON gigs_list(ip_hash, created_at DESC)`),
+    db.prepare(`
       CREATE TABLE IF NOT EXISTS waitlist_button_clicks (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         product TEXT NOT NULL CHECK (product IN ('groove_explorer', 'sangha')),
@@ -2246,6 +2267,9 @@ async function handleEnrollOwnerSession(request, env, corsHeaders) {
       env.DB.prepare(
         `UPDATE sangha_platform_clicks SET is_owner = 1 WHERE session_hash IN (?, ?) AND is_owner = 0`
       ).bind(primaryHash, fallbackHash),
+      env.DB.prepare(
+        `UPDATE gigs_list SET is_owner = 1 WHERE session_hash IN (?, ?) AND is_owner = 0`
+      ).bind(primaryHash, fallbackHash),
     ]);
     migratedEvents = Number((batchRes[2] && batchRes[2].meta && batchRes[2].meta.changes) || 0);
     migratedWaitlist =
@@ -4096,6 +4120,238 @@ async function handleGetGrooveExplorerWaitlist(request, url, env, corsHeaders) {
   );
 }
 
+async function handlePostGigsList(request, env, corsHeaders) {
+  const contentLength = Number(request.headers.get("content-length") || 0);
+  if (contentLength > 4096) {
+    return jsonResponse({ ok: false, error: "Payload too large" }, 413, corsHeaders);
+  }
+
+  let body;
+  try {
+    const rawText = await request.text();
+    if (rawText.length > 4096) {
+      return jsonResponse({ ok: false, error: "Payload too large" }, 413, corsHeaders);
+    }
+    body = JSON.parse(rawText);
+  } catch (_) {
+    return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400, corsHeaders);
+  }
+
+  const honeypot = stripCrLf((body && (body.website || body.company)) || "", 200);
+  if (honeypot) {
+    return jsonResponse({ ok: true, status: "created" }, 200, corsHeaders);
+  }
+
+  const emailRaw = stripCrLf((body && body.email) || "", 254);
+  const emailNorm = emailRaw.toLowerCase();
+  const domainPart = emailNorm.split("@")[1] || "";
+  if (
+    !emailNorm ||
+    emailNorm.length > 254 ||
+    !SANGHA_EMAIL_RE.test(emailNorm) ||
+    domainPart.includes("..") ||
+    domainPart.startsWith(".") ||
+    domainPart.endsWith(".")
+  ) {
+    return jsonResponse({ ok: false, error: "Please enter a valid email address." }, 400, corsHeaders);
+  }
+
+  const auth = await verifyOwnerWaitlistAuth(request, env);
+  const nowDate = getNowDate(env);
+  const nowIso = toIsoSec(nowDate);
+  const name = stripCrLf((body && body.name) || "", 120);
+  const handle = stripCrLf((body && body.handle) || "", 80);
+  const note = stripCrLf((body && body.note) || "", 280);
+  const source = stripCrLf((body && body.source) || "manual", 64) || "manual";
+  const ipRaw = request.headers.get("cf-connecting-ip") || "0.0.0.0";
+  const salt = String(env.IP_HASH_SALT || "btmm-d1-default-salt-v1");
+  const ipHash = await sha256Hex(`${salt}:ip:${ipRaw}`, 20);
+
+  let sessionHash = stripCrLf((body && body.session_hash) || "", 64).toLowerCase();
+  let fallbackSessHash = "";
+  const rawSeed = stripCrLf((body && (body.session_id || body.visitor_seed)) || "", 128);
+  if (rawSeed && VISITOR_SEED_RE.test(rawSeed)) {
+    const domainInput = `btmm-session-v1:${rawSeed}`;
+    sessionHash = (await sha256Hex(domainInput, 24)).toLowerCase();
+    fallbackSessHash = fallbackHash24(domainInput).toLowerCase();
+  } else if (!SESSION_HASH_RE.test(sessionHash)) {
+    const ua = request.headers.get("user-agent") || "";
+    sessionHash = await sha256Hex(`${salt}:sess:${ipRaw}:${ua}`, 24);
+  }
+
+  const cfCountry = stripCrLf(
+    (body && body.country) ||
+      (request.cf && request.cf.country) ||
+      request.headers.get("cf-ipcountry") ||
+      "",
+    8
+  ).toUpperCase();
+  const country = cfCountry && cfCountry !== "XX" ? cfCountry : "";
+
+  const clientOwnerFlag =
+    body && (body.is_owner === true || body.is_owner === 1 || body.is_owner === "1");
+  const isOwnerVal = clientOwnerFlag ? 1 : 0;
+
+  const existing = await env.DB.prepare(
+    `SELECT id, name, handle, note, is_owner FROM gigs_list WHERE email_norm = ? LIMIT 1`
+  )
+    .bind(emailNorm)
+    .first();
+
+  if (existing) {
+    const nextName = name || existing.name || "";
+    const nextHandle = handle || existing.handle || "";
+    const nextNote = note || existing.note || "";
+    const nextIsOwner = Number(existing.is_owner || 0) === 1 || isOwnerVal === 1 ? 1 : 0;
+    await env.DB.prepare(
+      `UPDATE gigs_list SET name = ?, handle = ?, note = ?, is_owner = ?, updated_at = ? WHERE id = ?`
+    )
+      .bind(nextName, nextHandle, nextNote, nextIsOwner, nowIso, existing.id)
+      .run();
+    return jsonResponse({ ok: true, status: "updated" }, 200, corsHeaders);
+  }
+
+  if (!auth.valid) {
+    const oneHourAgoIso = toIsoSec(new Date(nowDate.getTime() - 3600 * 1000));
+    const rateRow = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM gigs_list WHERE ip_hash = ? AND created_at >= ?`
+    )
+      .bind(ipHash, oneHourAgoIso)
+      .first();
+    if (Number((rateRow && rateRow.cnt) || 0) >= GROOVE_EXPLORER_IP_HOURLY_SIGNUP_CAP) {
+      return jsonResponse(
+        { ok: false, error: "Too many signups from this network. Please try again later." },
+        429,
+        corsHeaders
+      );
+    }
+  }
+
+  const unsubscribeToken = randomHexToken(16);
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO gigs_list (
+       email_norm, email_raw, name, handle, note, source, session_hash, ip_hash, country,
+       is_owner, unsubscribe_token, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      emailNorm,
+      emailRaw,
+      name,
+      handle,
+      note,
+      source,
+      sessionHash,
+      ipHash,
+      country,
+      isOwnerVal,
+      unsubscribeToken,
+      nowIso,
+      nowIso
+    )
+    .run();
+
+  return jsonResponse({ ok: true, status: "created" }, 200, corsHeaders);
+}
+
+async function handleGetGigsList(request, url, env, corsHeaders) {
+  const auth = await verifyOwnerWaitlistAuth(request, env);
+  const requireAuth = url.searchParams.get("require_auth") === "1";
+
+  if (auth.provided && !auth.valid) {
+    return jsonResponse({ ok: false, error: "Unauthorized" }, 401, corsHeaders);
+  }
+  if (requireAuth && !auth.valid) {
+    return jsonResponse({ ok: false, error: "Owner authentication required" }, 401, corsHeaders);
+  }
+
+  const audience = normalizeAudience(url.searchParams.get("audience"));
+  const isOwnerVal = audience === "owner" ? 1 : 0;
+  const rangeKey = normalizeRangeKey(url.searchParams.get("range"));
+  const sinceIso = rangeToSinceIso(rangeKey);
+  const windowOnly = url.searchParams.get("window_only") === "1";
+  const generatedAt = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+
+  const [totalRow, winRow] = await Promise.all([
+    env.DB.prepare(`SELECT COUNT(*) AS cnt FROM gigs_list WHERE is_owner = ?`)
+      .bind(isOwnerVal)
+      .first(),
+    rangeKey === "all"
+      ? Promise.resolve(null)
+      : env.DB.prepare(
+          `SELECT COUNT(*) AS cnt FROM gigs_list WHERE is_owner = ? AND created_at >= ?`
+        )
+          .bind(isOwnerVal, sinceIso)
+          .first(),
+  ]);
+
+  const total = Number((totalRow && totalRow.cnt) || 0);
+  const windowCount = rangeKey === "all" ? total : Number((winRow && winRow.cnt) || 0);
+
+  if (!auth.valid) {
+    return jsonResponse(
+      {
+        ok: true,
+        authenticated: false,
+        generated_at: generatedAt,
+        audience,
+        range: rangeKey,
+        total,
+        window_count: windowCount,
+      },
+      200,
+      corsHeaders
+    );
+  }
+
+  const signupsSql =
+    windowOnly && rangeKey !== "all"
+      ? `SELECT id, email_raw, name, handle, note, source, country, is_owner, created_at, updated_at
+         FROM gigs_list
+         WHERE is_owner = ? AND created_at >= ?
+         ORDER BY created_at DESC, id DESC
+         LIMIT 500`
+      : `SELECT id, email_raw, name, handle, note, source, country, is_owner, created_at, updated_at
+         FROM gigs_list
+         WHERE is_owner = ?
+         ORDER BY created_at DESC, id DESC
+         LIMIT 500`;
+
+  const rowsRes =
+    windowOnly && rangeKey !== "all"
+      ? await env.DB.prepare(signupsSql).bind(isOwnerVal, sinceIso).all()
+      : await env.DB.prepare(signupsSql).bind(isOwnerVal).all();
+
+  const signups = ((rowsRes && rowsRes.results) || []).map((r) => ({
+    id: Number(r.id),
+    email: r.email_raw,
+    name: r.name || "",
+    handle: r.handle || "",
+    note: r.note || "",
+    source: r.source || "manual",
+    country: r.country || "",
+    is_owner: Number(r.is_owner || 0),
+    in_window: rangeKey === "all" ? true : String(r.created_at || "") >= sinceIso,
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+  }));
+
+  return jsonResponse(
+    {
+      ok: true,
+      authenticated: true,
+      generated_at: generatedAt,
+      audience,
+      range: rangeKey,
+      total,
+      window_count: windowCount,
+      signups,
+    },
+    200,
+    corsHeaders
+  );
+}
+
 const CANONICAL_GHIO_PROJECTS = {
   "/music-map": { path: "/music-map", title: "Music Map" },
   "/groove-explorer": { path: "/groove-explorer", title: "Groove Explorer" },
@@ -4820,6 +5076,17 @@ export default {
       scheduleSanghaWaitlistFlush(env, ctx);
       scheduleGrooveExplorerWaitlistFlush(env, ctx);
       return handleGetGrooveExplorerWaitlist(request, url, env, corsHeaders);
+    }
+
+    if (
+      (url.pathname === "/api/gigs-list" || url.pathname === "/api/gigs-interest") &&
+      request.method === "POST"
+    ) {
+      return handlePostGigsList(request, env, corsHeaders);
+    }
+
+    if (url.pathname === "/api/gigs-list" && request.method === "GET") {
+      return handleGetGigsList(request, url, env, corsHeaders);
     }
 
     if (url.pathname === "/api/waitlist-click" && request.method === "POST") {
