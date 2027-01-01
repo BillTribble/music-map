@@ -678,7 +678,7 @@ function encodeMimeSubject(subject) {
   return `=?UTF-8?B?${utf8ToBase64(clean)}?=`;
 }
 
-function buildMimeMessage({ from, to, replyTo, subject, text, html }) {
+function buildMimeMessage({ from, to, replyTo, subject, text, html, unsubscribeUrl }) {
   const boundary = `btmm_${crypto.randomUUID().replace(/-/g, "")}`;
   const msgIdDomain = (String(from || "").match(/@([A-Za-z0-9.-]+)/) || [])[1] || "alerts.billtribble.com";
   const msgId = `<${crypto.randomUUID()}@${msgIdDomain}>`;
@@ -686,6 +686,7 @@ function buildMimeMessage({ from, to, replyTo, subject, text, html }) {
   const crlfText = text.replace(/\r?\n/g, "\r\n");
   const crlfHtml = html.replace(/\r?\n/g, "\r\n");
   const cleanReplyTo = stripCrLf(replyTo || "", 254);
+  const cleanUnsub = stripCrLf(unsubscribeUrl || "", 300);
 
   const headers = [
     `From: ${stripCrLf(from, 160)}`,
@@ -693,6 +694,10 @@ function buildMimeMessage({ from, to, replyTo, subject, text, html }) {
   ];
   if (cleanReplyTo && EMAIL_RE.test(cleanReplyTo) && !/[<>]/.test(cleanReplyTo)) {
     headers.push(`Reply-To: ${cleanReplyTo}`);
+  }
+  if (cleanUnsub && /^https:\/\//i.test(cleanUnsub) && !/[<>]/.test(cleanUnsub)) {
+    headers.push(`List-Unsubscribe: <${cleanUnsub}>`);
+    headers.push(`List-Unsubscribe-Post: List-Unsubscribe=One-Click`);
   }
   headers.push(
     `Subject: ${encodeMimeSubject(subject)}`,
@@ -799,8 +804,59 @@ async function deliverEmailPayload(mail, env) {
   const statuses = [];
   let deliveredAll = false;
 
-  if (env.RESEND_API_KEY && recipients.length) {
-    const fromAddr = stripCrLf(env.NOTIFY_FROM_EMAIL || "Music Map <onboarding@resend.dev>", 160);
+  if (!deliveredAll && env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS && recipients.length) {
+    try {
+      const smtpRes = await sendViaSmtps(mail, recipients, env);
+      if (smtpRes) {
+        statuses.push(smtpRes);
+        deliveredAll = true;
+      }
+    } catch (err) {
+      statuses.push(`smtps:err:${String(err && err.message ? err.message : err).slice(0, 60)}`);
+    }
+  }
+
+  if (!deliveredAll && env.EMAIL && typeof env.EMAIL.send === "function" && recipients.length) {
+    try {
+      const fromMailbox = stripCrLf(env.NOTIFY_FROM_EMAIL || `noreply@${env.EMAIL_DOMAIN || "alerts.billtribble.com"}`, 160);
+      const fromName = stripCrLf(mail.fromName || "Bill Tribble Site", 80);
+      const cleanFrom = fromMailbox.replace(/^.*<|>$/g, "");
+      const { EmailMessage } = await import("cloudflare:email");
+      let cfSent = 0;
+      const cfErrors = [];
+      for (const rcpt of recipients) {
+        try {
+          const rawMime = buildMimeMessage({
+            from: `${fromName} <${cleanFrom}>`,
+            to: rcpt,
+            replyTo: mail.replyTo,
+            subject: mail.subject,
+            text: mail.text,
+            html: mail.html,
+          });
+          const message = new EmailMessage(cleanFrom, rcpt, rawMime);
+          await env.EMAIL.send(message);
+          cfSent++;
+        } catch (rcptErr) {
+          cfErrors.push(String(rcptErr && rcptErr.message ? rcptErr.message : rcptErr).slice(0, 100));
+        }
+      }
+      if (cfSent === recipients.length) {
+        statuses.push(`cf_email:sent:${cfSent}`);
+        deliveredAll = true;
+      } else if (cfSent > 0) {
+        statuses.push(`cf_email:partial:${cfSent}/${recipients.length}${cfErrors.length ? `:${cfErrors[0]}` : ""}`);
+        deliveredAll = true;
+      } else {
+        statuses.push(`cf_email:err:${cfErrors[0] || "send_failed"}`);
+      }
+    } catch (err) {
+      statuses.push(`cf_email:err:${String(err && err.message ? err.message : err).slice(0, 100)}`);
+    }
+  }
+
+  if (!deliveredAll && env.RESEND_API_KEY && recipients.length) {
+    const fromAddr = stripCrLf(env.SANGHA_FROM_EMAIL || env.NOTIFY_FROM_EMAIL || "Music Map <onboarding@resend.dev>", 160);
     const apiKey = String(env.RESEND_API_KEY).trim();
     const batchPayload = {
       from: fromAddr,
@@ -850,57 +906,6 @@ async function deliverEmailPayload(mail, env) {
       }
     } else {
       statuses.push(`resend:err:${batchResp.status}`);
-    }
-  }
-
-  if (!deliveredAll && env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS && recipients.length) {
-    try {
-      const smtpRes = await sendViaSmtps(mail, recipients, env);
-      if (smtpRes) {
-        statuses.push(smtpRes);
-        deliveredAll = true;
-      }
-    } catch (err) {
-      statuses.push(`smtps:err:${String(err && err.message ? err.message : err).slice(0, 60)}`);
-    }
-  }
-
-  if (!deliveredAll && env.EMAIL && typeof env.EMAIL.send === "function" && recipients.length) {
-    try {
-      const fromMailbox = stripCrLf(env.NOTIFY_FROM_EMAIL || `noreply@${env.EMAIL_DOMAIN || "alerts.billtribble.com"}`, 160);
-      const fromName = stripCrLf(mail.fromName || "Bill Tribble Site", 80);
-      const cleanFrom = fromMailbox.replace(/^.*<|>$/g, "");
-      const { EmailMessage } = await import("cloudflare:email");
-      let cfSent = 0;
-      const cfErrors = [];
-      for (const rcpt of recipients) {
-        try {
-          const rawMime = buildMimeMessage({
-            from: `${fromName} <${cleanFrom}>`,
-            to: rcpt,
-            replyTo: mail.replyTo,
-            subject: mail.subject,
-            text: mail.text,
-            html: mail.html,
-          });
-          const message = new EmailMessage(cleanFrom, rcpt, rawMime);
-          await env.EMAIL.send(message);
-          cfSent++;
-        } catch (rcptErr) {
-          cfErrors.push(String(rcptErr && rcptErr.message ? rcptErr.message : rcptErr).slice(0, 100));
-        }
-      }
-      if (cfSent === recipients.length) {
-        statuses.push(`cf_email:sent:${cfSent}`);
-        deliveredAll = true;
-      } else if (cfSent > 0) {
-        statuses.push(`cf_email:partial:${cfSent}/${recipients.length}${cfErrors.length ? `:${cfErrors[0]}` : ""}`);
-        deliveredAll = true;
-      } else {
-        statuses.push(`cf_email:err:${cfErrors[0] || "send_failed"}`);
-      }
-    } catch (err) {
-      statuses.push(`cf_email:err:${String(err && err.message ? err.message : err).slice(0, 100)}`);
     }
   }
 
@@ -2682,17 +2687,170 @@ async function verifyOwnerWaitlistAuth(request, env) {
 
 const SANGHA_LATEST_RELEASE_URL = "https://releases.btribble.com/latest";
 const SANGHA_RELEASES_PAGE_URL = "https://releases.btribble.com/";
+const SANGHA_IOS_TESTFLIGHT_URL = "https://testflight.apple.com/join/7U3ZHuk9";
+const WORKER_PUBLIC_ORIGIN = "https://music-map-events.billtribble.workers.dev";
+const UNSUB_TOKEN_RE = /^[a-f0-9]{16,64}$/i;
 
-async function sendSanghaDownloadLinkEmail(emailRaw, platform, env) {
-  const apiKey = String((env && env.RESEND_API_KEY) || "").trim();
-  if (!apiKey || !emailRaw) return false;
+const UNSUB_LIST_META = {
+  sangha: { table: "sangha_waitlist", label: "Sangha Looper", home: "https://sangha.btribble.com/" },
+  groove: { table: "groove_explorer_waitlist", label: "Groove Explorer", home: "https://groove.btribble.com/" },
+  mailing: { table: "gigs_list", label: "Bill Tribble updates", home: "https://billtribble.com/" },
+};
 
-  const fromAddr = stripCrLf(
-    (env && (env.SANGHA_FROM_EMAIL || env.NOTIFY_FROM_EMAIL)) || "Sangha Looper <onboarding@resend.dev>",
+function buildUnsubscribeUrl(listKey, token) {
+  const cleanTok = String(token || "").trim();
+  if (!UNSUB_TOKEN_RE.test(cleanTok)) return "";
+  const key = Object.prototype.hasOwnProperty.call(UNSUB_LIST_META, listKey) ? listKey : "sangha";
+  return `${WORKER_PUBLIC_ORIGIN}/api/unsubscribe?list=${encodeURIComponent(key)}&token=${encodeURIComponent(cleanTok)}`;
+}
+
+function renderUnsubscribeHtml(title, bodyHtml, homeUrl) {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex" />
+  <title>${escHtml(title)}</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #0d0e14; color: #f2f4f8; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; padding: 24px; }
+    .card { max-width: 440px; width: 100%; background: #161822; border: 1px solid rgba(255,255,255,0.08); border-radius: 16px; padding: 28px; }
+    h1 { margin: 0 0 10px; font-size: 20px; font-weight: 600; }
+    p { margin: 0 0 20px; font-size: 14px; line-height: 1.55; color: #b4bccb; }
+    button { appearance: none; border: 0; border-radius: 999px; background: #57dee3; color: #0a0c10; font-family: inherit; font-size: 14px; font-weight: 600; padding: 11px 22px; cursor: pointer; }
+    button:hover { opacity: 0.92; }
+    a { color: #57dee3; text-decoration: none; font-size: 14px; }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>${escHtml(title)}</h1>
+    ${bodyHtml}
+    ${homeUrl ? `<p style="margin-top:20px;margin-bottom:0"><a href="${escHtml(homeUrl)}">&larr; Back to site</a></p>` : ""}
+  </main>
+</body>
+</html>`;
+}
+
+async function handleUnsubscribeRequest(request, url, env) {
+  let listParam = String(url.searchParams.get("list") || "").trim().toLowerCase();
+  let token = String(url.searchParams.get("token") || "").trim();
+
+  if (request.method === "POST") {
+    const ct = String(request.headers.get("content-type") || "").toLowerCase();
+    if (ct.includes("application/x-www-form-urlencoded")) {
+      const formText = await request.text().catch(() => "");
+      const params = new URLSearchParams(formText);
+      if (!listParam && params.get("list")) listParam = String(params.get("list")).trim().toLowerCase();
+      if (!token && params.get("token")) token = String(params.get("token")).trim();
+    }
+  }
+
+  const wantsJson = String(request.headers.get("accept") || "").includes("application/json");
+  const htmlHeaders = {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+  };
+
+  if (!UNSUB_TOKEN_RE.test(token)) {
+    if (wantsJson) return jsonResponse({ ok: false, error: "Invalid unsubscribe token" }, 400);
+    return new Response(
+      renderUnsubscribeHtml(
+        "Link not valid",
+        "<p>This unsubscribe link is missing or no longer valid.</p>",
+        "https://sangha.btribble.com/"
+      ),
+      { status: 400, headers: htmlHeaders }
+    );
+  }
+
+  const candidateKeys = Object.prototype.hasOwnProperty.call(UNSUB_LIST_META, listParam)
+    ? [listParam]
+    : ["sangha", "groove", "mailing"];
+
+  let matchedKey = null;
+  for (const key of candidateKeys) {
+    const meta = UNSUB_LIST_META[key];
+    const row = await env.DB.prepare(`SELECT id FROM ${meta.table} WHERE unsubscribe_token = ? LIMIT 1`)
+      .bind(token)
+      .first();
+    if (row) {
+      matchedKey = key;
+      break;
+    }
+  }
+
+  if (request.method === "GET") {
+    if (!matchedKey) {
+      return new Response(
+        renderUnsubscribeHtml(
+          "Already unsubscribed",
+          "<p>You're already unsubscribed (or this link is no longer active).</p>",
+          (UNSUB_LIST_META[listParam] && UNSUB_LIST_META[listParam].home) || "https://sangha.btribble.com/"
+        ),
+        { status: 200, headers: htmlHeaders }
+      );
+    }
+    const meta = UNSUB_LIST_META[matchedKey];
+    const bodyHtml = `<p>Stop receiving email updates about ${escHtml(meta.label)}?</p>
+<form method="POST" action="/api/unsubscribe">
+  <input type="hidden" name="list" value="${escHtml(matchedKey)}" />
+  <input type="hidden" name="token" value="${escHtml(token)}" />
+  <button type="submit">Unsubscribe</button>
+</form>`;
+    return new Response(renderUnsubscribeHtml(`Unsubscribe from ${meta.label}`, bodyHtml, meta.home), {
+      status: 200,
+      headers: htmlHeaders,
+    });
+  }
+
+  // POST: delete matching row (handles both confirmation button and RFC 8058 one-click clients)
+  let deleted = false;
+  let targetMeta = UNSUB_LIST_META[listParam] || UNSUB_LIST_META.sangha;
+  if (matchedKey) {
+    targetMeta = UNSUB_LIST_META[matchedKey];
+    await env.DB.prepare(`DELETE FROM ${targetMeta.table} WHERE unsubscribe_token = ?`).bind(token).run();
+    deleted = true;
+  }
+
+  if (wantsJson) {
+    return jsonResponse({ ok: true, unsubscribed: true, removed: deleted }, 200);
+  }
+  return new Response(
+    renderUnsubscribeHtml(
+      "You've been unsubscribed",
+      `<p>We won't email you about ${escHtml(targetMeta.label)} again.</p>`,
+      targetMeta.home
+    ),
+    { status: 200, headers: htmlHeaders }
+  );
+}
+
+async function sendSanghaDownloadLinkEmail(emailRaw, platform, env, unsubscribeToken = "") {
+  if (!emailRaw) return false;
+
+  const fromMailbox = stripCrLf(
+    (env && (env.SANGHA_FROM_EMAIL || env.NOTIFY_FROM_EMAIL)) ||
+      `noreply@${(env && env.EMAIL_DOMAIN) || "alerts.billtribble.com"}`,
     160
   );
-  const replyTo = stripCrLf((env && env.NOTIFY_TO_EMAIL) || "", 160);
+  const cfFrom = stripCrLf(
+    (env && env.NOTIFY_FROM_EMAIL) ||
+      `noreply@${(env && env.EMAIL_DOMAIN) || "alerts.billtribble.com"}`,
+    160
+  ).replace(/^.*<|>$/g, "");
+  const replyTo = stripCrLf((env && env.NOTIFY_TO_EMAIL) || "bill@btribble.com", 160);
+  const unsubscribeUrl = buildUnsubscribeUrl("sangha", unsubscribeToken);
+  const unsubText = unsubscribeUrl
+    ? `\n\nDon't want updates about Sangha Looper? Unsubscribe: ${unsubscribeUrl}`
+    : "";
+  const unsubHtml = unsubscribeUrl
+    ? `\n  <p style="font-size:11px;color:#888;margin-top:20px">You received this because you requested Sangha Looper updates. <a href="${unsubscribeUrl}" style="color:#888;text-decoration:underline">Unsubscribe</a></p>`
+    : "";
+  const logoHeaderHtml = `\n  <div style="margin:0 0 18px"><a href="https://sangha.btribble.com/" style="text-decoration:none;color:#1d1d1f;display:inline-block"><img src="https://sangha.btribble.com/assets/sangha-logo.png" alt="Sangha Looper" width="44" height="44" style="display:inline-block;vertical-align:middle;border:0;border-radius:10px;width:44px;height:44px"><span style="display:inline-block;vertical-align:middle;margin-left:10px;font-size:17px;font-weight:600;letter-spacing:-0.01em;color:#1d1d1f">Sangha Looper</span></a></div>`;
   const normPlatform = String(platform || "").trim().toLowerCase();
+  const isIos = normPlatform === "ios";
   const isNonMac = normPlatform && normPlatform !== "macos" && VALID_SANGHA_PLATFORMS.has(normPlatform);
   const platformLabel = isNonMac ? VALID_SANGHA_PLATFORMS.get(normPlatform) : "macOS";
 
@@ -2700,7 +2858,43 @@ async function sendSanghaDownloadLinkEmail(emailRaw, platform, env) {
   let text;
   let html;
 
-  if (isNonMac) {
+  if (isIos) {
+    subject = "Your Sangha Looper iOS beta link";
+    text = [
+      "Hi there,",
+      "",
+      "Thanks for trying out Sangha Looper on iOS!",
+      "",
+      "Here's your TestFlight invite link (open it on your iPhone or iPad with Apple's free TestFlight app):",
+      "",
+      SANGHA_IOS_TESTFLIGHT_URL,
+      "",
+      "This is my first self-released music software, and I'm really glad to have you on board. I'd love to hear where you are in the world and a bit about your music making — plus any links you can share if you feel inclined!",
+      "",
+      "Feel free to just reply to this email with any thoughts, questions, or bug reports.",
+      "",
+      "Warmly,",
+      "",
+      "Bill.",
+      "",
+      "-------",
+      "",
+      "My own music and other projects - billtribble.com",
+    ].join("\n") + unsubText;
+
+    html = `<div style="font-family:Inter,system-ui,-apple-system,sans-serif;line-height:1.6;color:#1d1d1f;max-width:560px">${logoHeaderHtml}
+  <p>Hi there,</p>
+  <p>Thanks for trying out Sangha Looper on iOS!</p>
+  <p>Here's your TestFlight invite link (open it on your iPhone or iPad with Apple's free TestFlight app):</p>
+  <p><a href="${SANGHA_IOS_TESTFLIGHT_URL}" style="color:#008489;font-weight:600">${SANGHA_IOS_TESTFLIGHT_URL}</a></p>
+  <p>This is my first self-released music software, and I'm really glad to have you on board. I'd love to hear where you are in the world and a bit about your music making — plus any links you can share if you feel inclined!</p>
+  <p>Feel free to just reply to this email with any thoughts, questions, or bug reports.</p>
+  <p>Warmly,</p>
+  <p>Bill.</p>
+  <p style="color:#888;margin:18px 0 8px">-------</p>
+  <p style="font-size:13px;color:#555">My own music and other projects - <a href="https://billtribble.com" style="color:#008489">billtribble.com</a></p>${unsubHtml}
+</div>`;
+  } else if (isNonMac) {
     const platArticle = /^[aeiou]/i.test(platformLabel) ? "an" : "a";
     subject = `Sangha Looper for ${platformLabel} — you're on the list`;
     text = [
@@ -2708,7 +2902,7 @@ async function sendSanghaDownloadLinkEmail(emailRaw, platform, env) {
       "",
       "Thanks for your interest in Sangha Looper!",
       "",
-      `I've noted that you want to loop on ${platformLabel} — right now Sangha is macOS-only, and seeing which platforms people ask for helps me decide what to build next. I'll email you as soon as ${platArticle} ${platformLabel} version is ready.`,
+      `I've noted that you want to loop on ${platformLabel} — right now Sangha is available on macOS and iOS (TestFlight), and seeing which platforms people ask for helps me decide what to build next. I'll email you as soon as ${platArticle} ${platformLabel} version is ready.`,
       "",
       `(If you ever want to try it on a Mac in the meantime, the macOS releases live at ${SANGHA_RELEASES_PAGE_URL}.)`,
       "",
@@ -2723,19 +2917,19 @@ async function sendSanghaDownloadLinkEmail(emailRaw, platform, env) {
       "-------",
       "",
       "My own music and other projects - billtribble.com",
-    ].join("\n");
+    ].join("\n") + unsubText;
 
-    html = `<div style="font-family:Inter,system-ui,-apple-system,sans-serif;line-height:1.6;color:#1d1d1f;max-width:560px">
+    html = `<div style="font-family:Inter,system-ui,-apple-system,sans-serif;line-height:1.6;color:#1d1d1f;max-width:560px">${logoHeaderHtml}
   <p>Hi there,</p>
   <p>Thanks for your interest in Sangha Looper!</p>
-  <p>I've noted that you want to loop on ${escHtml(platformLabel)} — right now Sangha is macOS-only, and seeing which platforms people ask for helps me decide what to build next. I'll email you as soon as ${platArticle} ${escHtml(platformLabel)} version is ready.</p>
+  <p>I've noted that you want to loop on ${escHtml(platformLabel)} — right now Sangha is available on macOS and iOS (TestFlight), and seeing which platforms people ask for helps me decide what to build next. I'll email you as soon as ${platArticle} ${escHtml(platformLabel)} version is ready.</p>
   <p>(If you ever want to try it on a Mac in the meantime, the macOS releases live at <a href="${SANGHA_RELEASES_PAGE_URL}" style="color:#008489">${SANGHA_RELEASES_PAGE_URL}</a>.)</p>
   <p>I'd love to hear where you are in the world and a bit about your music making — plus any links you can share if you feel inclined!</p>
   <p>Please do get in touch.</p>
   <p>Warmly,</p>
   <p>Bill.</p>
   <p style="color:#888;margin:18px 0 8px">-------</p>
-  <p style="font-size:13px;color:#555">My own music and other projects - <a href="https://billtribble.com" style="color:#008489">billtribble.com</a></p>
+  <p style="font-size:13px;color:#555">My own music and other projects - <a href="https://billtribble.com" style="color:#008489">billtribble.com</a></p>${unsubHtml}
 </div>`;
   } else {
     subject = "Your copy of Sangha Looper";
@@ -2748,7 +2942,7 @@ async function sendSanghaDownloadLinkEmail(emailRaw, platform, env) {
       "",
       SANGHA_RELEASES_PAGE_URL,
       "",
-      "This is my first bit of self-released music software, and I'm really glad to have you on board. I'd love to hear where you are in the world and a bit about your music making — plus any links you can share if you feel inclined!",
+      "This is my first self-released music software, and I'm really glad to have you on board. I'd love to hear where you are in the world and a bit about your music making — plus any links you can share if you feel inclined!",
       "",
       "Feel free to just reply to this email with any thoughts, questions, or bug reports.",
       "",
@@ -2759,37 +2953,70 @@ async function sendSanghaDownloadLinkEmail(emailRaw, platform, env) {
       "-------",
       "",
       "My own music and other projects - billtribble.com",
-    ].join("\n");
+    ].join("\n") + unsubText;
 
-    html = `<div style="font-family:Inter,system-ui,-apple-system,sans-serif;line-height:1.6;color:#1d1d1f;max-width:560px">
+    html = `<div style="font-family:Inter,system-ui,-apple-system,sans-serif;line-height:1.6;color:#1d1d1f;max-width:560px">${logoHeaderHtml}
   <p>Hi there,</p>
   <p>Thanks for trying out Sangha Looper!</p>
   <p>You can grab the latest macOS release here:</p>
   <p><a href="${SANGHA_RELEASES_PAGE_URL}" style="color:#008489;font-weight:600">${SANGHA_RELEASES_PAGE_URL}</a></p>
-  <p>This is my first bit of self-released music software, and I'm really glad to have you on board. I'd love to hear where you are in the world and a bit about your music making — plus any links you can share if you feel inclined!</p>
+  <p>This is my first self-released music software, and I'm really glad to have you on board. I'd love to hear where you are in the world and a bit about your music making — plus any links you can share if you feel inclined!</p>
   <p>Feel free to just reply to this email with any thoughts, questions, or bug reports.</p>
   <p>Warmly,</p>
   <p>Bill.</p>
   <p style="color:#888;margin:18px 0 8px">-------</p>
-  <p style="font-size:13px;color:#555">My own music and other projects - <a href="https://billtribble.com" style="color:#008489">billtribble.com</a></p>
+  <p style="font-size:13px;color:#555">My own music and other projects - <a href="https://billtribble.com" style="color:#008489">billtribble.com</a></p>${unsubHtml}
 </div>`;
   }
 
-  try {
-    const payload = { from: fromAddr, to: [emailRaw], subject, text, html };
-    if (replyTo) payload.reply_to = replyTo;
-    const res = await fetch("https://api.resend.com/emails", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    });
-    return res.ok;
-  } catch (_) {
-    return false;
+  // Primary transport: Resend API if configured (supports arbitrary external recipients)
+  const apiKey = String((env && env.RESEND_API_KEY) || "").trim();
+  if (apiKey) {
+    try {
+      const payload = { from: fromMailbox, to: [emailRaw], subject, text, html };
+      if (replyTo) payload.reply_to = replyTo;
+      if (unsubscribeUrl) {
+        payload.headers = {
+          "List-Unsubscribe": `<${unsubscribeUrl}>`,
+          "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+        };
+      }
+      const res = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) return true;
+      const errBody = await res.text().catch(() => "");
+      console.error("[sangha-welcome-email] resend failed:", res.status, errBody.slice(0, 200));
+    } catch (err) {
+      console.error("[sangha-welcome-email] resend failed:", String((err && err.message) || err));
+    }
   }
+
+  // Fallback transport: Cloudflare Email Sending native binding (verified sender domain alerts.billtribble.com)
+  if (env && env.EMAIL && typeof env.EMAIL.send === "function") {
+    try {
+      const { EmailMessage } = await import("cloudflare:email");
+      const rawMime = buildMimeMessage({
+        from: `Bill Tribble <${cfFrom}>`,
+        to: emailRaw,
+        replyTo,
+        subject,
+        text,
+        html,
+        unsubscribeUrl,
+      });
+      await env.EMAIL.send(new EmailMessage(cfFrom, emailRaw, rawMime));
+      return true;
+    } catch (err) {
+      console.error("[sangha-welcome-email] cf_email failed:", String((err && err.message) || err));
+    }
+  }
+  return false;
 }
 
 function buildSanghaWaitlistEmail(rec) {
@@ -3168,10 +3395,15 @@ async function handlePostSanghaInterest(request, env, ctx, corsHeaders) {
 
   const clientOwnerFlag =
     body && (body.is_owner === true || body.is_owner === 1 || body.is_owner === "1");
-  const isOwnerVal = clientOwnerFlag || Boolean(enrolledOwnerRow) ? 1 : 0;
+  const isOwnerEmail =
+    emailNorm === "bill@btribble.com" ||
+    emailNorm === "billinfant@gmail.com" ||
+    /^bill\+[^@]+@btribble\.com$/.test(emailNorm) ||
+    /^billinfant\+[^@]+@gmail\.com$/.test(emailNorm);
+  const isOwnerVal = clientOwnerFlag || Boolean(enrolledOwnerRow) || isOwnerEmail ? 1 : 0;
 
   const existing = await env.DB.prepare(
-    `SELECT id, platform, is_owner, updated_at, notified_at FROM sangha_waitlist WHERE email_norm = ? LIMIT 1`
+    `SELECT id, platform, is_owner, unsubscribe_token, updated_at, notified_at FROM sangha_waitlist WHERE email_norm = ? LIMIT 1`
   )
     .bind(emailNorm)
     .first();
@@ -3181,12 +3413,36 @@ async function handlePostSanghaInterest(request, env, ctx, corsHeaders) {
   const expiresAt = nowEpoch + SANGHA_SIGNUP_TOKEN_TTL_SEC;
 
   if (existing) {
-    // Duplicate email: never fire a duplicate notification or leak prior platform; guard existing platform with fillonly
+    // Duplicate email: never fire a duplicate owner notification or leak prior platform; guard existing platform with fillonly.
+    // For iOS TestFlight, still email the invite link (rate-limited per IP) so prior macOS / iOS waitlist signups get it immediately.
     const storedHash = existing.platform ? `fillonly:${rawTokHash}` : rawTokHash;
     const nextIsOwner = Number(existing.is_owner || 0) === 1 || isOwnerVal === 1 ? 1 : 0;
     const nextPlatform = existing.platform || initialPlatform || null;
+    let welcomeEmailSent = false;
+
+    if (initialPlatform === "ios") {
+      const oneHourAgoIso = new Date(nowDate.getTime() - 3600 * 1000)
+        .toISOString()
+        .replace(/\.\d{3}Z$/, "Z");
+      const rateRow = await env.DB.prepare(
+        `SELECT COUNT(*) AS cnt FROM sangha_waitlist WHERE ip_hash = ? AND updated_at >= ?`
+      )
+        .bind(ipHash, oneHourAgoIso)
+        .first();
+      if (Number((rateRow && rateRow.cnt) || 0) >= SANGHA_IP_HOURLY_SIGNUP_CAP) {
+        return jsonResponse(
+          { ok: false, error: "Too many requests from this network. Please try again later." },
+          429,
+          corsHeaders
+        );
+      }
+      welcomeEmailSent = await sendSanghaDownloadLinkEmail(emailRaw, "ios", env, existing.unsubscribe_token);
+    }
+
     const nextUpdatedAt =
-      nextPlatform !== (existing.platform || null) ? nowIso : existing.updated_at || nowIso;
+      nextPlatform !== (existing.platform || null) || initialPlatform === "ios"
+        ? nowIso
+        : existing.updated_at || nowIso;
     await env.DB.prepare(
       `UPDATE sangha_waitlist
        SET platform = ?, is_owner = ?, signup_token_hash = ?, signup_token_expires_at = ?, updated_at = ?
@@ -3204,7 +3460,7 @@ async function handlePostSanghaInterest(request, env, ctx, corsHeaders) {
         signup_token: signupToken,
         platform: null,
         download_url: SANGHA_LATEST_RELEASE_URL,
-        welcome_email_sent: false,
+        welcome_email_sent: welcomeEmailSent,
       },
       200,
       corsHeaders
@@ -3268,7 +3524,7 @@ async function handlePostSanghaInterest(request, env, ctx, corsHeaders) {
   }
   scheduleSanghaWaitlistFlush(env, ctx);
 
-  const welcomeEmailSent = await sendSanghaDownloadLinkEmail(emailRaw, initialPlatform, env);
+  const welcomeEmailSent = await sendSanghaDownloadLinkEmail(emailRaw, initialPlatform, env, unsubscribeToken);
 
   return jsonResponse(
     {
@@ -3967,7 +4223,12 @@ async function handlePostGrooveExplorerInterest(request, env, ctx, corsHeaders) 
 
   const clientOwnerFlag =
     body && (body.is_owner === true || body.is_owner === 1 || body.is_owner === "1");
-  const isOwnerVal = clientOwnerFlag || Boolean(enrolledOwnerRow) ? 1 : 0;
+  const isOwnerEmail =
+    emailNorm === "bill@btribble.com" ||
+    emailNorm === "billinfant@gmail.com" ||
+    /^bill\+[^@]+@btribble\.com$/.test(emailNorm) ||
+    /^billinfant\+[^@]+@gmail\.com$/.test(emailNorm);
+  const isOwnerVal = clientOwnerFlag || Boolean(enrolledOwnerRow) || isOwnerEmail ? 1 : 0;
 
   const existing = await env.DB.prepare(
     `SELECT id, is_owner, updated_at, notified_at FROM groove_explorer_waitlist WHERE email_norm = ? LIMIT 1`
@@ -4146,7 +4407,7 @@ async function handleGetGrooveExplorerWaitlist(request, url, env, corsHeaders) {
   );
 }
 
-const MAILING_LIST_VALID_TOPICS = ["apps", "gigs"];
+const MAILING_LIST_VALID_TOPICS = ["apps", "gigs", "writing"];
 
 function normalizeMailingTopics(raw, fallback = "gigs") {
   if (raw === undefined || raw === null) return fallback;
@@ -4165,9 +4426,15 @@ function normalizeMailingTopics(raw, fallback = "gigs") {
       set.add("apps");
     } else if (t === "gigs" || t === "events") {
       set.add("gigs");
-    } else if (t === "both" || t === "all") {
+    } else if (t === "writing" || t === "blog" || t === "posts" || t === "essays") {
+      set.add("writing");
+    } else if (t === "both") {
       set.add("apps");
       set.add("gigs");
+    } else if (t === "all") {
+      set.add("apps");
+      set.add("gigs");
+      set.add("writing");
     }
   }
   const ordered = MAILING_LIST_VALID_TOPICS.filter((t) => set.has(t));
@@ -4181,8 +4448,15 @@ function parseMailingTopicsList(topicsStr) {
 
 function formatMailingTopicsLabel(topicsStr) {
   const list = parseMailingTopicsList(topicsStr);
-  const labels = list.map((t) => (t === "apps" ? "Music apps" : "Gigs"));
-  return labels.join(" & ") || "Gigs";
+  const labels = list.map((t) => {
+    if (t === "apps") return "Music apps";
+    if (t === "writing") return "Writing";
+    return "Gigs";
+  });
+  if (labels.length === 0) return "Gigs";
+  if (labels.length === 1) return labels[0];
+  if (labels.length === 2) return `${labels[0]} & ${labels[1]}`;
+  return `${labels.slice(0, -1).join(", ")} & ${labels[labels.length - 1]}`;
 }
 
 function buildMailingListSignupEmail(rec) {
@@ -4282,7 +4556,7 @@ async function handlePostGigsList(request, env, corsHeaders, ctx) {
     : "gigs";
   if (topicsProvided && !normalizedTopics) {
     return jsonResponse(
-      { ok: false, error: "Please pick at least one option (Music apps or Gigs)." },
+      { ok: false, error: "Please pick at least one option (Music apps, Gigs, or Writing)." },
       400,
       corsHeaders
     );
@@ -5249,6 +5523,10 @@ export default {
     if (url.pathname === "/api/hotlist" && request.method === "GET") {
       scheduleSanghaWaitlistFlush(env, ctx);
       return handleGetHotlist(url, env, corsHeaders);
+    }
+
+    if (url.pathname === "/api/unsubscribe" && (request.method === "GET" || request.method === "POST")) {
+      return handleUnsubscribeRequest(request, url, env);
     }
 
     if (
